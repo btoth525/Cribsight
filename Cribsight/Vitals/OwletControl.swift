@@ -18,6 +18,22 @@ struct OwletControl {
         let displayName: String
     }
 
+    /// One of the camera's BUILT-IN sound-machine tracks (white noise, ocean,
+    /// lullabies…). These play on the camera itself via its native audio player
+    /// (`/api/lullaby/*`) — the reliable path — unlike uploaded MP3s, which have
+    /// to be pushed to the speaker channel. The camera reports only a UUID and a
+    /// duration; it has no names, so the UI numbers them.
+    struct CameraTrack: Identifiable, Equatable {
+        var id: String { uuid }
+        let uuid: String
+        let durationMs: Int
+        var index: Int = 0
+        var displayName: String {
+            durationMs > 0 ? "Camera sound \(index)" : "Camera sound \(index) (empty)"
+        }
+        var isPlayable: Bool { durationMs > 0 }
+    }
+
     // MARK: Lullabies / sounds
 
     /// `GET /api/sounds` — parsed leniently (array of strings, array of objects,
@@ -54,6 +70,47 @@ struct OwletControl {
                      completion: @escaping (Bool, String?) -> Void = { _, _ in }) {
         guard let url = URL(string: base + "/api/sounds") else { completion(false, nil); return }
         let req = multipart(url: url, field: "file", filename: filename, data: data, mime: mime)
+        send(req, completion)
+    }
+
+    // MARK: Camera sound machine (native player — the reliable path)
+
+    /// `GET /api/lullaby/<camera>/tracks` — the camera's built-in tracks.
+    func listCameraTracks(camera: String, completion: @escaping ([CameraTrack]) -> Void) {
+        guard let url = URL(string: base + "/api/lullaby/" + encode(camera) + "/tracks") else {
+            completion([]); return
+        }
+        var req = URLRequest(url: url); req.timeoutInterval = 12
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            let tracks = OwletControl.parseCameraTracks(data)
+            DispatchQueue.main.async { completion(tracks) }
+        }.resume()
+    }
+
+    /// `POST /api/lullaby/<camera>/play` — play a built-in track on the camera.
+    /// `repeat` loops it like a sound machine; `timeoutMs` is an optional camera-
+    /// side sleep timer (0 = none).
+    func playCameraTrack(camera: String, uuid: String, repeatTrack: Bool = true,
+                         timeoutMs: Int = 0,
+                         completion: @escaping (Bool, String?) -> Void = { _, _ in }) {
+        guard let url = URL(string: base + "/api/lullaby/" + encode(camera) + "/play") else {
+            completion(false, nil); return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body: [String: Any] = ["uuid": uuid, "repeat": repeatTrack]
+        if timeoutMs > 0 { body["timeout_ms"] = timeoutMs }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        send(req, completion)
+    }
+
+    /// `POST /api/lullaby/<camera>/stop`
+    func stopCameraSound(camera: String, completion: @escaping (Bool, String?) -> Void = { _, _ in }) {
+        guard let url = URL(string: base + "/api/lullaby/" + encode(camera) + "/stop") else {
+            completion(false, nil); return
+        }
+        var req = URLRequest(url: url); req.httpMethod = "POST"
         send(req, completion)
     }
 
@@ -115,6 +172,24 @@ struct OwletControl {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         req.httpBody = body
         return req
+    }
+
+    /// Parse `/api/lullaby/<cam>/tracks` -> `{ok, items:[{uuid,duration_ms}]}`.
+    /// Numbers real (non-empty) tracks 1..N for display; keeps only playable ones.
+    static func parseCameraTracks(_ data: Data?) -> [CameraTrack] {
+        guard let data,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = obj["items"] as? [[String: Any]] else { return [] }
+        var out: [CameraTrack] = []
+        var n = 0
+        for it in items {
+            guard let uuid = it["uuid"] as? String else { continue }
+            let dur = (it["duration_ms"] as? Int) ?? Int((it["duration_ms"] as? Double) ?? 0)
+            guard dur > 0 else { continue }          // skip empty placeholder slots
+            n += 1
+            out.append(CameraTrack(uuid: uuid, durationMs: dur, index: n))
+        }
+        return out
     }
 
     static func parseSounds(_ data: Data?) -> [Sound] {

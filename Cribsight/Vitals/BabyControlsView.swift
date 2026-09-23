@@ -1,9 +1,9 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Baby Mode controls for an Owlet-bridge camera: hold-to-talk (two-way audio)
-/// and a lullaby library you can play, add, and delete — all routed through the
-/// bridge's REST API.
+/// Baby Mode controls for an Owlet-bridge camera: the camera's built-in sound
+/// machine (native player — plays reliably on the camera), hold-to-talk, and a
+/// custom-MP3 lullaby library — all routed through the bridge's REST API.
 struct BabyControlsView: View {
     let control: OwletControl
     /// Bridge camera name (the Owlet-bridge camera's `streamName`).
@@ -13,6 +13,9 @@ struct BabyControlsView: View {
     @StateObject private var recorder = TalkRecorder()
     @State private var sounds: [OwletControl.Sound] = []
     @State private var loadingSounds = true
+    @State private var cameraTracks: [OwletControl.CameraTrack] = []
+    @State private var loadingTracks = true
+    @State private var playingUUID: String?
     @State private var sending = false
     @State private var showImporter = false
     @State private var status: String?
@@ -21,6 +24,7 @@ struct BabyControlsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                cameraSoundSection
                 talkSection
                 lullabySection
             }
@@ -48,10 +52,90 @@ struct BabyControlsView: View {
             .fileImporter(isPresented: $showImporter,
                           allowedContentTypes: [.audio, .mp3, .wav, .mpeg4Audio],
                           allowsMultipleSelection: false) { handleImport($0) }
-            .onAppear(perform: loadSounds)
+            .onAppear { loadSounds(); loadCameraTracks() }
         }
         .preferredColorScheme(.dark)
         .tint(Theme.accent)
+    }
+
+    // MARK: Camera sound machine (built-in — the reliable path)
+
+    private var cameraSoundSection: some View {
+        Section {
+            if loadingTracks {
+                HStack { ProgressView().tint(Theme.accent); Text("Loading…").foregroundStyle(Theme.textSecondary) }
+            } else if cameraTracks.isEmpty {
+                Text("This camera reported no built-in sounds. Tap refresh, or make sure the camera is streaming.")
+                    .font(.caption).foregroundStyle(Theme.textSecondary)
+            } else {
+                ForEach(cameraTracks) { track in
+                    Button { toggleCameraTrack(track) } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: playingUUID == track.uuid ? "stop.circle.fill" : "play.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(playingUUID == track.uuid ? Theme.danger : Theme.accent)
+                            Text(track.displayName).foregroundStyle(Theme.textPrimary)
+                            Spacer()
+                            if playingUUID == track.uuid {
+                                Text("Playing").font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+                            } else {
+                                Text(Self.durationLabel(track.durationMs))
+                                    .font(.caption).foregroundStyle(Theme.textTertiary)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if playingUUID != nil {
+                Button(role: .destructive) { stopCameraSound() } label: {
+                    Label("Stop sound", systemImage: "stop.circle.fill")
+                }
+            }
+        } header: {
+            HStack {
+                Text("Sound machine")
+                Spacer()
+                Button { loadCameraTracks() } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.plain).foregroundStyle(Theme.textSecondary)
+            }
+        } footer: {
+            Text("The camera's built-in soothing sounds. Tap one to loop it on the camera speaker, tap again to stop.")
+        }
+    }
+
+    private func toggleCameraTrack(_ track: OwletControl.CameraTrack) {
+        if playingUUID == track.uuid { stopCameraSound(); return }
+        Haptics.tap()
+        playingUUID = track.uuid
+        flash("Playing \(track.displayName)…")
+        control.playCameraTrack(camera: camera, uuid: track.uuid, repeatTrack: true) { ok, message in
+            if !ok {
+                if playingUUID == track.uuid { playingUUID = nil }
+                flash(message ?? "Couldn't play \(track.displayName)")
+            }
+        }
+    }
+
+    private func stopCameraSound() {
+        Haptics.tap()
+        playingUUID = nil
+        control.stopCameraSound(camera: camera) { _, _ in }
+        flash("Stopped")
+    }
+
+    private func loadCameraTracks() {
+        loadingTracks = true
+        control.listCameraTracks(camera: camera) { list in
+            cameraTracks = list
+            loadingTracks = false
+        }
+    }
+
+    private static func durationLabel(_ ms: Int) -> String {
+        guard ms > 0 else { return "" }
+        let s = ms / 1000
+        return s >= 60 ? "\(s / 60)m \(s % 60)s" : "\(s)s"
     }
 
     // MARK: Talk

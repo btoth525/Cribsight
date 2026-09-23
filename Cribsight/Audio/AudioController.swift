@@ -1,12 +1,42 @@
 import Foundation
 import AVFoundation
 import AudioToolbox
+import WebRTC
 
-/// App-wide audio session for listen-in. Uses `.playback` so camera audio is
-/// heard even when the device's silent switch is on, and recovers the session
-/// after interruptions (e.g. a phone call) and route changes.
+/// App-wide audio session for listen-in, and recovery after interruptions
+/// (a phone call) and route changes (headphones unplugged).
+///
+/// Why this goes through `RTCAudioSession` and not `AVAudioSession` directly:
+/// libwebrtc's iOS audio device module owns the session while a peer connection
+/// is playing. When playout starts it applies *its own* configuration
+/// (`RTCAudioSessionConfiguration.webRTC()`), which is `playAndRecord` +
+/// `voiceChat` -- and on an iPhone that routes to the **earpiece**, not the
+/// speaker. Build 3 then set `.playback` on the plain AVAudioSession from a
+/// route-change handler, so the two fought: the audio unit had been created
+/// under one category and the app swapped it underneath. Net result was a
+/// monitor that showed video and played nothing you could hear (2026-09-23).
+///
+/// The fix is a single configuration that both sides use. `RTCFactory` hands it
+/// to libwebrtc before the first peer connection exists, and this class applies
+/// the very same object through `RTCAudioSession` (which wraps AVAudioSession
+/// and keeps libwebrtc's bookkeeping consistent).
 final class AudioController {
     static let shared = AudioController()
+
+    /// The one listen-in configuration.
+    ///  * `playAndRecord` -- what libwebrtc's VoiceProcessingIO unit needs; also
+    ///    not silenced by the ringer switch.
+    ///  * `.defaultToSpeaker` -- loudspeaker, never the earpiece.
+    ///  * `.allowBluetoothHFP` -- AirPods / car.
+    ///  * `.mixWithOthers` -- a white-noise app keeps playing while you listen.
+    ///  * mode `.default` -- no FaceTime-style ducking of that other audio.
+    static let listenConfiguration: RTCAudioSessionConfiguration = {
+        let cfg = RTCAudioSessionConfiguration.webRTC()
+        cfg.category = AVAudioSession.Category.playAndRecord.rawValue
+        cfg.categoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+        cfg.mode = AVAudioSession.Mode.default.rawValue
+        return cfg
+    }()
 
     private var observersInstalled = false
 
@@ -22,12 +52,11 @@ final class AudioController {
     /// released the session yet — without this, an overnight interruption could
     /// leave the monitor silent until someone touches the phone.
     private func reactivate(attempt: Int) {
-        let session = AVAudioSession.sharedInstance()
+        let session = RTCAudioSession.sharedInstance()
+        session.lockForConfiguration()
+        defer { session.unlockForConfiguration() }
         do {
-            // Mix with other audio so a white-noise / sound-machine app keeps
-            // playing while you listen in (don't duck it for hours).
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
+            try session.setConfiguration(Self.listenConfiguration, active: true)
         } catch {
             guard attempt < 4 else { return }
             let delay = 0.25 * pow(2.0, Double(attempt))   // 0.25, 0.5, 1, 2s
@@ -38,7 +67,10 @@ final class AudioController {
     }
 
     func deactivate() {
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        let session = RTCAudioSession.sharedInstance()
+        session.lockForConfiguration()
+        defer { session.unlockForConfiguration() }
+        try? session.setActive(false)
     }
 
     /// A short alert tone played when a cry/sound alert fires (if enabled).

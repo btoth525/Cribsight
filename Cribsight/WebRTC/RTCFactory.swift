@@ -5,6 +5,10 @@ import WebRTC
 /// libwebrtc expects a single instance per process, so we keep one.
 enum RTCFactory {
     static let shared: RTCPeerConnectionFactory = {
+        // libwebrtc applies this when its audio device module starts playout.
+        // It must be the SAME configuration AudioController activates, or the
+        // two fight over the AVAudioSession (see AudioController).
+        RTCAudioSessionConfiguration.setWebRTC(AudioController.listenConfiguration)
         RTCInitializeSSL()
         let encoder = RTCDefaultVideoEncoderFactory()
         let decoder = RTCDefaultVideoDecoderFactory()

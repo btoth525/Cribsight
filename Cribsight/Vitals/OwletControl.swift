@@ -153,7 +153,10 @@ final class TalkRecorder: NSObject, ObservableObject {
 
     func start() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .voiceChat,
+        // Same category/options as AudioController.listenConfiguration, so
+        // holding Talk never re-routes the listen-in audio (mode stays .default
+        // too: .voiceChat would move playout to the earpiece on iPhone).
+        try? session.setCategory(.playAndRecord, mode: .default,
                                  options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers])
         try? session.setActive(true)
         let url = FileManager.default.temporaryDirectory

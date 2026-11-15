@@ -8,7 +8,7 @@ struct ToastView: View {
     var body: some View {
         HStack(spacing: 9) {
             Image(systemName: "bell.badge.fill")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Theme.accentWarm)
             Text(message)
                 .font(.subheadline.weight(.semibold))

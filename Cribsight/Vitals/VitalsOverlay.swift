@@ -41,7 +41,7 @@ struct VitalsOverlay: View {
     private func stat(_ field: VitalsField, _ vitals: Vitals) -> some View {
         HStack(spacing: 4) {
             Image(systemName: icon(field, vitals))
-                .font(.system(size: 12, weight: .semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(field.color(from: vitals))
             Text(field.value(from: vitals) ?? "—")
                 .font(.callout.weight(.semibold).monospacedDigit())

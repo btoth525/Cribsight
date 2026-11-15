@@ -182,7 +182,7 @@ struct MonitorView: View {
             Spacer()
             HStack(spacing: 6) {
                 Image(systemName: "lock.fill")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.caption.weight(.semibold))
                 Text("Locked · long-press to unlock")
                     .font(.caption.weight(.semibold))
             }

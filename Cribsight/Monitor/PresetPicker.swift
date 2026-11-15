@@ -12,7 +12,7 @@ struct PresetPicker: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: preset.systemImage)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.caption.weight(.semibold))
                         Text(preset.name)
                             .font(.caption.weight(.semibold))
                     }

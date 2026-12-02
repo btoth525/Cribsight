@@ -261,3 +261,251 @@ final class TalkRecorder: NSObject, ObservableObject {
         return (data, url.lastPathComponent, "audio/m4a")
     }
 }
+
+// MARK: - BridgeGate: the Owlet bridge through Frigate's login
+
+/// Routes every request to the Owlet bridge through Frigate's password-protected port.
+///
+/// The bridge answers on the home network with no password at all: its admin page, the baby's
+/// vitals, the camera's speaker and its video were open to any device on the Wi-Fi. Frigate's web
+/// server now carries a protected door for it (`/api/apex-owlet/…` for the bridge's own API,
+/// `/api/apex-owlet-rtc/…` for the video offer), behind the same Frigate login the cameras use, so
+/// the bridge's own ports can be closed to everything else.
+///
+/// Nothing at the call sites changes: this is a `URLProtocol`, so the vitals poll, the sound
+/// machine, talk and the video offer keep asking for `http://<bridge>:8088/…` / `:1985/…` and are
+/// carried through the door with a login. If the door can't be used (no Frigate login saved, an
+/// older server without it, a wrong password) the request goes to the bridge directly, as before.
+final class BridgeGate: @unchecked Sendable {
+    static let shared = BridgeGate()
+
+    private let lock = NSLock()
+    private var owletHost = ""
+    private var vitalsPort = 8088
+    private var controlPort = 1985
+    private var frigateBase: String?
+    private var username = ""
+    private var password = ""
+    private var token: String?
+    private var waiters: [(String?) -> Void] = []
+    private var loggingIn = false
+    /// The door failed (unreachable, login refused): go direct until then, instead of paying a
+    /// timeout (or a refused login, which Frigate rate-limits) on every 3-second vitals poll.
+    private var skipUntil = Date.distantPast
+
+    /// Never routed back through `BridgeGateProtocol`.
+    let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = []
+        configuration.timeoutIntervalForRequest = 12
+        configuration.httpShouldSetCookies = false
+        return URLSession(configuration: configuration)
+    }()
+
+    static func install() {
+        URLProtocol.registerClass(BridgeGateProtocol.self)
+    }
+
+    func configure(owlet: OwletBridgeSettings, connection: ConnectionSettings, password: String?) {
+        lock.lock(); defer { lock.unlock() }
+        let base: String? = connection.mode == .frigate && connection.isComplete && !(password ?? "").isEmpty
+            ? "\(connection.scheme)://\(connection.hostTrimmed):\(connection.frigatePort)" : nil
+        if base != frigateBase || connection.username != username || (password ?? "") != self.password {
+            token = nil
+            skipUntil = .distantPast
+        }
+        owletHost = owlet.hostTrimmed
+        vitalsPort = owlet.vitalsPort
+        controlPort = owlet.controlPort
+        frigateBase = base
+        username = connection.username.trimmingCharacters(in: .whitespaces)
+        self.password = password ?? ""
+    }
+
+    /// Whether `url` is a call to the bridge that the door can carry.
+    func handles(_ url: URL) -> Bool { securedURL(for: url) != nil }
+
+    /// The same call, through Frigate: nil when it isn't a bridge call or there's no door to use.
+    func securedURL(for url: URL) -> URL? {
+        lock.lock(); defer { lock.unlock() }
+        guard let frigateBase, !owletHost.isEmpty, url.scheme == "http", url.host == owletHost,
+              Date() >= skipUntil, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        let path: String
+        if url.port == vitalsPort {
+            path = "/api/apex-owlet" + (parts.percentEncodedPath.isEmpty ? "/" : parts.percentEncodedPath)
+        } else if url.port == controlPort, parts.path == "/api/webrtc" {
+            path = "/api/apex-owlet-rtc/webrtc"
+        } else if url.port == controlPort, parts.path == "/api/streams" {
+            path = "/api/apex-owlet-rtc/streams"
+        } else {
+            return nil
+        }
+        guard let base = URLComponents(string: frigateBase) else { return nil }
+        parts.scheme = base.scheme
+        parts.host = base.host
+        parts.port = base.port
+        parts.percentEncodedPath = path
+        return parts.url
+    }
+
+    func skip(for seconds: TimeInterval) {
+        lock.lock(); skipUntil = Date().addingTimeInterval(seconds); lock.unlock()
+    }
+
+    func forgetToken() {
+        lock.lock(); token = nil; lock.unlock()
+    }
+
+    /// The Frigate token, logging in when there isn't one. One login at a time; nil when it fails.
+    func withToken(_ completion: @escaping (String?) -> Void) {
+        lock.lock()
+        if let token { lock.unlock(); completion(token); return }
+        guard let frigateBase, let url = URL(string: frigateBase + "/api/login") else {
+            lock.unlock(); completion(nil); return
+        }
+        waiters.append(completion)
+        if loggingIn { lock.unlock(); return }
+        loggingIn = true
+        let body = try? JSONSerialization.data(withJSONObject: ["user": username, "password": password])
+        lock.unlock()
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        request.timeoutInterval = 8
+        session.dataTask(with: request) { [weak self] _, response, _ in
+            guard let self else { return }
+            var found: String?
+            if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+               let fields = http.allHeaderFields as? [String: String] {
+                found = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+                    .first { $0.name == "frigate_token" }?.value
+            }
+            self.lock.lock()
+            self.token = found
+            self.loggingIn = false
+            // A refused or unreachable login: stay off the door for five minutes (Frigate limits
+            // wrong-password attempts, and the vitals poll would spend them all).
+            if found == nil { self.skipUntil = Date().addingTimeInterval(300) }
+            let waiting = self.waiters
+            self.waiters = []
+            self.lock.unlock()
+            waiting.forEach { $0(found) }
+        }.resume()
+    }
+}
+
+/// Carries bridge requests through `BridgeGate`'s door, falling back to the bridge directly.
+final class BridgeGateProtocol: URLProtocol, @unchecked Sendable {
+    private static let handledKey = "cribsight.bridgegate.handled"
+    private var running: URLSessionDataTask?
+    private var stopped = false
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let url = request.url, URLProtocol.property(forKey: handledKey, in: request) == nil else { return false }
+        return BridgeGate.shared.handles(url)
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let original = request.url, let secured = BridgeGate.shared.securedURL(for: original) else {
+            direct()
+            return
+        }
+        let body = request.httpBody ?? Self.read(request.httpBodyStream)
+        attempt(secured: secured, body: body, retried: false)
+    }
+
+    override func stopLoading() {
+        stopped = true
+        running?.cancel()
+    }
+
+    private func attempt(secured: URL, body: Data?, retried: Bool) {
+        BridgeGate.shared.withToken { [weak self] token in
+            guard let self, !self.stopped else { return }
+            guard let token else { self.direct(body: body); return }
+            var through = self.request
+            through.url = secured
+            through.httpBody = body
+            through.httpBodyStream = nil
+            through.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            through.setValue("frigate_token=\(token)", forHTTPHeaderField: "Cookie")
+            self.running = BridgeGate.shared.session.dataTask(with: through) { [weak self] data, response, error in
+                guard let self, !self.stopped else { return }
+                guard let http = response as? HTTPURLResponse, error == nil else {
+                    // The door didn't answer: the bridge directly, and no more tries for a minute.
+                    BridgeGate.shared.skip(for: 60)
+                    self.direct(body: body)
+                    return
+                }
+                switch http.statusCode {
+                case 401, 403:
+                    // The token ran out (they last a day): one fresh login, then give the door up.
+                    BridgeGate.shared.forgetToken()
+                    if retried {
+                        BridgeGate.shared.skip(for: 300)
+                        self.direct(body: body)
+                    } else {
+                        self.attempt(secured: secured, body: body, retried: true)
+                    }
+                case 404 where String(data: data ?? Data(), encoding: .utf8)?.contains("\"detail\"") == true:
+                    // Frigate's own "Not Found": a server without the door.
+                    BridgeGate.shared.skip(for: 600)
+                    self.direct(body: body)
+                default:
+                    self.deliver(data: data, response: self.relabel(http))
+                }
+            }
+            self.running?.resume()
+        }
+    }
+
+    /// The bridge directly, exactly as the app asked.
+    private func direct(body: Data? = nil) {
+        guard !stopped else { return }
+        let plain = (request as NSURLRequest).mutableCopy() as? NSMutableURLRequest ?? NSMutableURLRequest(url: request.url ?? URL(fileURLWithPath: "/"))
+        URLProtocol.setProperty(true, forKey: Self.handledKey, in: plain)
+        if let body {
+            plain.httpBody = body
+            plain.httpBodyStream = nil
+        }
+        running = BridgeGate.shared.session.dataTask(with: plain as URLRequest) { [weak self] data, response, error in
+            guard let self, !self.stopped else { return }
+            if let response {
+                self.deliver(data: data, response: response)
+            } else {
+                self.client?.urlProtocol(self, didFailWithError: error ?? URLError(.cannotConnectToHost))
+            }
+        }
+        running?.resume()
+    }
+
+    /// The response as if it had come from the URL the app asked for.
+    private func relabel(_ http: HTTPURLResponse) -> URLResponse {
+        guard let url = request.url, let headers = http.allHeaderFields as? [String: String] else { return http }
+        return HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: "HTTP/1.1", headerFields: headers) ?? http
+    }
+
+    private func deliver(data: Data?, response: URLResponse) {
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if let data, !data.isEmpty { client?.urlProtocol(self, didLoad: data) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    private static func read(_ stream: InputStream?) -> Data? {
+        guard let stream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 32 * 1024)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+}

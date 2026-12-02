@@ -106,6 +106,8 @@ final class AppConfig: ObservableObject {
             self.settings = .default
         }
         applyOwletBridgeDefaults()
+        BridgeGate.install()
+        configureBridgeGate()
     }
 
     /// One-time correction so the pre-set bridge values reach existing installs too
@@ -125,13 +127,22 @@ final class AppConfig: ObservableObject {
     private func persist() {
         guard let data = try? JSONEncoder().encode(settings) else { return }
         defaults.set(data, forKey: storageKey)
+        configureBridgeGate()
+    }
+
+    /// Keeps `BridgeGate` (the Owlet bridge through Frigate's login) on the current addresses.
+    private func configureBridgeGate() {
+        BridgeGate.shared.configure(owlet: settings.owlet, connection: settings.connection, password: frigatePassword)
     }
 
     // MARK: Credentials (Keychain)
 
     var frigatePassword: String? {
         get { Keychain.get(account: ConnectionSettings.keychainAccount) }
-        set { Keychain.set(newValue, account: ConnectionSettings.keychainAccount) }
+        set {
+            Keychain.set(newValue, account: ConnectionSettings.keychainAccount)
+            configureBridgeGate()
+        }
     }
 
     // MARK: Derived

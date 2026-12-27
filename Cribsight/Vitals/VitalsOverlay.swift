@@ -9,7 +9,23 @@ struct VitalsOverlay: View {
     let camera: CameraSettings
     /// On a big pane the pulse and oxygen are sized to be read from across the room.
     var large = false
+    /// Large only: how big, and how much to show.
+    var scale: Double = 1
+    var detail: Detail = .words
+    /// Without the glass behind it.
+    var bare = false
     var onTap: () -> Void
+
+    enum Detail {
+        /// Pulse and oxygen alone; with sleep, sock and room; and with the last half hour drawn too.
+        case numbers, words, trends
+
+        /// What suits a floating card of this size.
+        static func fitting(scale: Double, screen: CGSize) -> Detail {
+            if scale < 0.6 { return .numbers }
+            return scale >= 1.25 && min(screen.width, screen.height) >= 600 ? .trends : .words
+        }
+    }
 
     /// Wrap onto a new row after this many metrics so the pill never runs off a tile.
     private let perRow = 3
@@ -26,7 +42,7 @@ struct VitalsOverlay: View {
         if !fields.isEmpty {
             // A tap gesture, not a Button: a pinch that starts here must not open the history.
             Group {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 6 * s) {
                     if let vitals = service.vitals(for: camera) {
                         ForEach(owletAlerts, id: \.self) { alertRow($0) }
                         if let note = sockNote { noteRow(note) }
@@ -49,9 +65,9 @@ struct VitalsOverlay: View {
                         noteRow(service.reachable ? "Waiting for Owlet…" : "Owlet not connected")
                     }
                 }
-                .padding(.horizontal, large ? 18 : 12)
-                .padding(.vertical, large ? 12 : 8)
-                .glassCard(cornerRadius: large ? 24 : 18)
+                .padding(.horizontal, large ? 18 * s : 12)
+                .padding(.vertical, large ? 12 * s : 8)
+                .modifier(CardGlass(on: !bare, corner: large ? 24 * s : 18))
             }
             .contentShape(Rectangle())
             .onTapGesture { onTap() }
@@ -79,16 +95,18 @@ struct VitalsOverlay: View {
 
     private func alertRow(_ text: String) -> some View {
         Label(text, systemImage: "exclamationmark.triangle.fill")
-            .font((large ? Font.title3 : .callout).weight(.bold))
+            .font((large ? Font.system(size: 20 * s) : .callout).weight(.bold))
             .foregroundStyle(Theme.danger)
     }
 
     private func noteRow(_ text: String) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: "heart.slash").font((large ? Font.title3 : .caption).weight(.semibold)).foregroundStyle(Theme.warn)
-            Text(text).font((large ? Font.title2 : .callout).weight(.semibold)).foregroundStyle(Theme.textPrimary)
+            Image(systemName: "heart.slash").font((large ? Font.system(size: 20 * s) : .caption).weight(.semibold)).foregroundStyle(Theme.warn)
+            Text(text).font((large ? Font.system(size: 22 * s) : .callout).weight(.semibold)).foregroundStyle(Theme.textPrimary)
         }
     }
+
+    private var s: CGFloat { large ? scale : 1 }
 
     // MARK: Big pane
 
@@ -98,11 +116,21 @@ struct VitalsOverlay: View {
         let main = shown.filter { $0 == .heartRate || $0 == .oxygen }
         let rest = shown.filter { !main.contains($0) }
         if !main.isEmpty {
-            HStack(spacing: 28) {
-                ForEach(main) { bigStat($0, vitals) }
+            HStack(alignment: .top, spacing: 28 * s) {
+                ForEach(main) { field in
+                    VStack(alignment: .leading, spacing: 4 * s) {
+                        bigStat(field, vitals)
+                        if detail == .trends { trend(field) }
+                    }
+                }
             }
         }
-        Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 6) {
+        // With no pulse or oxygen to show, the room's readings are all there is.
+        if detail != .numbers || main.isEmpty { wordedGrid(rest, vitals) }
+    }
+
+    private func wordedGrid(_ rest: [VitalsField], _ vitals: Vitals) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 20 * s, verticalSpacing: 6 * s) {
             ForEach(Array(stride(from: 0, to: rest.count, by: 2)), id: \.self) { i in
                 GridRow {
                     worded(rest[i], vitals)
@@ -112,18 +140,45 @@ struct VitalsOverlay: View {
         }
     }
 
+    /// The last half hour of readings, with the lowest and highest in words.
+    private func trend(_ field: VitalsField) -> some View {
+        let dsn = service.sock(for: camera)?.dsn
+        let points: [Sparkline.Point] = service.history.map { sample in
+            let v = sample.snapshot.device(dsn: dsn)?.sensors
+            return .init(date: sample.date, value: (field == .heartRate ? v?.heartRate : v?.oxygen).map(Double.init))
+        }
+        let values = points.compactMap(\.value)
+        let minutes = Int((points.last?.date.timeIntervalSince(points.first?.date ?? Date()) ?? 0) / 60)
+        return VStack(alignment: .leading, spacing: 3 * s) {
+            Sparkline(points: points, color: field == .heartRate ? Theme.accentWarm : Theme.accent)
+                .frame(width: 150 * s, height: 40 * s)
+            if let lo = values.min(), let hi = values.max() {
+                Text((lo == hi ? "\(Int(lo))" : "\(Int(lo)) to \(Int(hi))") + (minutes < 1 ? " so far" : " in \(minutes) min"))
+                    .font(.system(size: 12 * s).monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+            }
+        }
+    }
+
     private func bigStat(_ field: VitalsField, _ vitals: Vitals) -> some View {
         let color = field.color(from: vitals)
         let odd = color == Theme.warn || color == Theme.danger
         return VStack(alignment: .leading, spacing: 0) {
-            Label(field.label, systemImage: odd ? "exclamationmark.triangle.fill" : field.icon)
-                .font(.headline)
-                .foregroundStyle(color)
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
+            HStack(spacing: 7 * s) {
+                if field == .heartRate && !odd {
+                    BeatingHeart(bpm: vitals.heartRate, color: color).frame(width: 20 * s, height: 20 * s)
+                } else {
+                    Image(systemName: odd ? "exclamationmark.triangle.fill" : field.icon)
+                }
+                Text(field.label)
+            }
+            .font(.system(size: 17 * s, weight: .semibold))
+            .foregroundStyle(color)
+            HStack(alignment: .firstTextBaseline, spacing: 4 * s) {
                 Text(field.value(from: vitals) ?? "—")
-                    .font(.system(size: 68, weight: .bold, design: .rounded).monospacedDigit())
+                    .font(.system(size: 68 * s, weight: .bold, design: .rounded).monospacedDigit())
                     .foregroundStyle(odd ? color : Theme.textPrimary)
-                Text(field.unit).font(.title3.weight(.semibold)).foregroundStyle(Theme.textSecondary)
+                Text(field.unit).font(.system(size: 20 * s, weight: .semibold)).foregroundStyle(Theme.textSecondary)
             }
         }
         .lineLimit(1)
@@ -143,7 +198,7 @@ struct VitalsOverlay: View {
         } icon: {
             Image(systemName: icon(field, vitals)).foregroundStyle(field.color(from: vitals))
         }
-        .font(.title3.weight(.semibold).monospacedDigit())
+        .font(.system(size: 20 * s, weight: .semibold).monospacedDigit())
         .lineLimit(1)
         .fixedSize()
     }
@@ -186,6 +241,15 @@ struct VitalsOverlay: View {
         case 63..<88: return "battery.75"
         default: return "battery.100"
         }
+    }
+}
+
+private struct CardGlass: ViewModifier {
+    let on: Bool
+    let corner: CGFloat
+
+    func body(content: Content) -> some View {
+        if on { content.glassCard(cornerRadius: corner) } else { content }
     }
 }
 
@@ -334,9 +398,10 @@ struct Sparkline: View {
                     .font(.caption).foregroundStyle(Theme.textTertiary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                let lo = values.min() ?? 0
-                let hi = values.max() ?? 1
-                let span = max(hi - lo, 4)
+                let least = values.min() ?? 0
+                let most = values.max() ?? 1
+                let span = max(most - least, 4)
+                let lo = least - (span - (most - least)) / 2       // a steady reading runs through the middle
                 let start = points.first?.date ?? Date()
                 let length = max((points.last?.date ?? start).timeIntervalSince(start), 1)
                 Path { p in

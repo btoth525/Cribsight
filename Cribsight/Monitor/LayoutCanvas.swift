@@ -80,6 +80,7 @@ struct LayoutCanvas: View {
                                controlsVisible: !vm.editingLayout && !vm.locked && vm.controlsVisible,
                                interactive: !vm.editingLayout && !vm.locked,
                                vitalsService: vm.vitals,
+                               widget: vm.widget,
                                showsPresets: !slot.touchesBottom,
                                onToggleFullscreen: { vm.toggleFullscreen(pane.id) },
                                onToast: { vm.showToast($0) },

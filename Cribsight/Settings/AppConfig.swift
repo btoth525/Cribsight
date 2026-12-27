@@ -60,6 +60,10 @@ struct AppSettings: Codable, Equatable {
     var hasCompletedOnboarding: Bool = false
     var hasSeenTour: Bool = false
     var owlet: OwletBridgeSettings = OwletBridgeSettings()
+    /// Where the vitals card is: on the picture or floating.
+    var vitalsWidget = VitalsWidget()
+    /// The same with one camera in fullscreen.
+    var vitalsWidgetFullscreen = VitalsWidget()
     /// The `HouseSetup.version` last applied here (0 = never).
     var houseVersion: Int = 0
 
@@ -89,6 +93,8 @@ extension AppSettings {
         if let v = (try? c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding)) ?? nil { hasCompletedOnboarding = v }
         if let v = (try? c.decodeIfPresent(Bool.self, forKey: .hasSeenTour)) ?? nil { hasSeenTour = v }
         if let v = (try? c.decodeIfPresent(OwletBridgeSettings.self, forKey: .owlet)) ?? nil { owlet = v }
+        if let v = (try? c.decodeIfPresent(VitalsWidget.self, forKey: .vitalsWidget)) ?? nil { vitalsWidget = v }
+        if let v = (try? c.decodeIfPresent(VitalsWidget.self, forKey: .vitalsWidgetFullscreen)) ?? nil { vitalsWidgetFullscreen = v }
         if let v = (try? c.decodeIfPresent(Int.self, forKey: .houseVersion)) ?? nil { houseVersion = v }
     }
 }

@@ -58,7 +58,21 @@ struct MonitorView: View {
                 emptyState
             }
 
+            if !vm.editingLayout, let camera = vm.babyCamera {
+                FloatingVitals(model: vm.widget, service: vm.vitals, camera: camera,
+                               controlsVisible: vm.controlsVisible && !vm.locked,
+                               interactive: !vm.locked) { showVitals(camera) }
+            }
+
             bottomControls
+
+            if vm.nightstandShown {
+                NightstandView(service: vm.vitals, camera: vm.babyCamera, rooms: vm.rooms,
+                               wakesOnSound: vm.config.settings.cryAlertsEnabled) {
+                    if vm.locked { vm.revealControls() } else { vm.setNightstand(false) }
+                }
+                .transition(.opacity)
+            }
 
             if vm.locked && vm.controlsVisible {
                 lockChip
@@ -74,6 +88,7 @@ struct MonitorView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
+        .coordinateSpace(.monitor)
         .contentShape(Rectangle())
         .onTapGesture { vm.toggleControls() }
         .onLongPressGesture(minimumDuration: 0.7) {
@@ -151,6 +166,7 @@ struct MonitorView: View {
                                controlsVisible: vm.controlsVisible && !vm.locked,
                                interactive: !vm.locked,
                                vitalsService: vm.vitals,
+                               widget: vm.widget,
                                others: vm.panes.filter { $0.source.id != pane.source.id },
                                onToggleFullscreen: { vm.toggleFullscreen(pane.id) },
                                onToast: { vm.showToast($0) },

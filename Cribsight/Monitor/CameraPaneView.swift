@@ -13,6 +13,8 @@ struct CameraPaneView: View {
     /// Live vitals source for the Baby Mode HUD (the overlay observes it directly so
     /// polling refreshes only the pill, not the video). Nil hides the HUD.
     var vitalsService: VitalsService? = nil
+    /// Where the vitals card is; it can be pulled off the picture.
+    var widget: VitalsWidgetModel? = nil
     /// Fullscreen: the cameras that aren't showing, so nothing about them goes unseen.
     var others: [PaneViewModel] = []
     /// Show the fisheye's saved framings inside the pane.
@@ -136,15 +138,16 @@ struct CameraPaneView: View {
 
     @ViewBuilder
     private func vitals(large: Bool) -> some View {
-        if pane.camera.babyMode, let vitalsService {
-            VitalsOverlay(service: vitalsService, camera: pane.camera, large: large) { onShowVitals?() }
+        if pane.camera.babyMode, let vitalsService, let widget {
+            DockedVitals(model: widget, service: vitalsService, camera: pane.camera, large: large,
+                         controlsVisible: controlsVisible, interactive: interactive) { onShowVitals?() }
                 .transition(.opacity)
         }
     }
 
     private var otherPills: some View {
         ForEach(others) { other in
-            OtherCameraPill(pane: other, service: vitalsService) { onToggleFullscreen() }
+            OtherCameraPill(pane: other, service: vitalsService, widget: widget) { onToggleFullscreen() }
         }
     }
 

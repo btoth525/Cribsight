@@ -45,6 +45,11 @@ struct HouseSetup {
         let value = UserDefaults.standard.double(forKey: "cribTestDrop")
         return value > 0 ? value : nil
     }()
+    /// -cribTestLoud <seconds>: the baby's room is "loud" for 5 s, that long after the app opens.
+    static let testLoud: TimeInterval? = {
+        let value = UserDefaults.standard.double(forKey: "cribTestLoud")
+        return value > 0 ? value : nil
+    }()
     #endif
 
     var hasLogin: Bool { !username.isEmpty && !password.isEmpty }

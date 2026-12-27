@@ -8,7 +8,7 @@ struct ControlBar: View {
     var onShowEvents: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             GlassIconButton(systemName: "gearshape.fill", label: "Settings") { onOpenSettings() }
 
             viewsMenu
@@ -26,6 +26,8 @@ struct ControlBar: View {
                 vm.toggleNight()
             }
 
+            GlassIconButton(systemName: "clock", label: "Nightstand") { vm.setNightstand(true) }
+
             GlassIconButton(systemName: vm.soundEvents.isEmpty ? "bell" : "bell.badge",
                             label: "History") {
                 onShowEvents()
@@ -36,7 +38,7 @@ struct ControlBar: View {
                 vm.showToast("Locked · long-press to unlock")
             }
         }
-        .padding(8)
+        .padding(7)
         .glassCard(cornerRadius: 30)
     }
 

@@ -9,7 +9,9 @@ import Combine
 final class MonitorViewModel: ObservableObject {
     @Published private(set) var panes: [PaneViewModel] = []
     @Published private(set) var activeLayout: PaneLayout
-    @Published var fullscreenPaneID: UUID?
+    @Published var fullscreenPaneID: UUID? {
+        didSet { widget.fullscreen = fullscreenPaneID != nil }
+    }
     @Published var controlsVisible = true
     @Published var locked = false
     @Published var nightActive = false
@@ -59,9 +61,30 @@ final class MonitorViewModel: ObservableObject {
     /// re-render the video panes.
     let vitals = VitalsService()
 
+    /// Where the vitals card is and how big. Views observe it directly, like `vitals`.
+    let widget: VitalsWidgetModel
+
+    /// The dark bedside screen. It gives way to the cameras for a while when a room gets loud.
+    @Published private(set) var nightstand = false
+    @Published private(set) var nightstandAwake = false
+    private var awakeUntil = Date.distantPast
+    var nightstandShown: Bool { nightstand && !nightstandAwake }
+
+    /// The camera the vitals belong to.
+    var babyCamera: CameraSettings? {
+        panes.first { $0.camera.babyMode }?.camera ?? config.cameras.first { $0.babyMode }
+    }
+
+    /// One pane per camera.
+    var rooms: [PaneViewModel] {
+        var seen = Set<UUID>()
+        return panes.filter { seen.insert($0.source.id).inserted }
+    }
+
     private var nightTimer: Timer?
     #if DEBUG
     private var testTimer: Timer?
+    private let openedAt = ProcessInfo.processInfo.systemUptime
     #endif
     private var controlsHideWork: DispatchWorkItem?
     private var toastWork: DispatchWorkItem?
@@ -74,6 +97,11 @@ final class MonitorViewModel: ObservableObject {
     init(config: AppConfig) {
         self.config = config
         self.activeLayout = config.activeLayout
+        self.widget = VitalsWidgetModel(stacked: config.settings.vitalsWidget,
+                                        fullscreen: config.settings.vitalsWidgetFullscreen) {
+            config.settings.vitalsWidget = $0
+            config.settings.vitalsWidgetFullscreen = $1
+        }
         Haptics.isEnabled = config.settings.hapticsEnabled
         rebuildPanes()
         evaluateNightMode()
@@ -165,8 +193,45 @@ final class MonitorViewModel: ObservableObject {
         alarmsPlayed = 0
     }
 
+    // MARK: Nightstand
+
+    func setNightstand(_ on: Bool) {
+        withAnimation(.easeInOut(duration: 0.5)) {
+            nightstand = on
+            nightstandAwake = false
+            if on { fullscreenPaneID = nil; controlsVisible = false }
+        }
+        if on { controlsHideWork?.cancel() } else { revealControls() }
+        Haptics.tap()
+    }
+
+    /// A loud room brings its camera up, full screen, until it has been quiet for a while.
+    private func watchNightstand(_ now: Date) {
+        guard nightstand else { return }
+        var loud = rooms.filter(\.cryActive)
+        #if DEBUG
+        if let at = HouseSetup.testLoud, (at..<(at + 5)).contains(ProcessInfo.processInfo.systemUptime - openedAt) {
+            loud = rooms.filter(\.camera.babyMode)
+        }
+        #endif
+        if !loud.isEmpty {
+            awakeUntil = now.addingTimeInterval(45)
+            let show = loud.count == 1 ? loud[0].id : nil
+            if !nightstandAwake || (show == nil && fullscreenPaneID != nil) {
+                withAnimation(.easeInOut(duration: 0.4)) { nightstandAwake = true; fullscreenPaneID = show }
+            }
+        } else if nightstandAwake, now >= awakeUntil {
+            withAnimation(.easeInOut(duration: 1)) {
+                nightstandAwake = false
+                fullscreenPaneID = nil
+                controlsVisible = false
+            }
+        }
+    }
+
     private func watch() {
         let now = Date()
+        watchNightstand(now)
         let gone: [LostCamera] = sources.values.compactMap { source in
             // A muted camera's sound isn't being listened to, so its loss isn't worth waking anyone.
             guard source.hasWorked, let trouble = source.trouble, let since = source.troubleSince,
@@ -335,6 +400,7 @@ final class MonitorViewModel: ObservableObject {
 
     func toggleFullscreen(_ id: UUID) {
         guard !editingLayout else { return }
+        if nightstandAwake { nightstand = false; nightstandAwake = false }   // taken over by hand
         withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
             fullscreenPaneID = (fullscreenPaneID == id) ? nil : id
         }
@@ -349,6 +415,7 @@ final class MonitorViewModel: ObservableObject {
 
     func toggleControls() {
         if editingLayout { return }
+        if nightstandAwake { awakeUntil = max(awakeUntil, Date().addingTimeInterval(45)) }   // still looking
         // When locked, a tap just briefly re-shows the "Locked" hint, then it fades.
         if locked { revealControls(); return }
         if controlsVisible {

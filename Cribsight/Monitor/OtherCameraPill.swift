@@ -5,6 +5,7 @@ import SwiftUI
 struct OtherCameraPill: View {
     @ObservedObject var pane: PaneViewModel
     var service: VitalsService?
+    var widget: VitalsWidgetModel?
     var onTap: () -> Void
 
     private var problem: String? {
@@ -19,7 +20,9 @@ struct OtherCameraPill: View {
                     .foregroundStyle(problem == nil ? Theme.live : Theme.warn)
                 Text(pane.camera.displayName).foregroundStyle(Theme.textPrimary)
                 if let problem { Text(problem).foregroundStyle(Theme.warn) }
-                if pane.camera.showsSock, let service { OtherVitals(service: service, camera: pane.camera) }
+                if pane.camera.showsSock, let service, let widget {
+                    OtherVitals(service: service, widget: widget, camera: pane.camera)
+                }
             }
             .font(.subheadline.weight(.semibold))
             .lineLimit(1)
@@ -37,10 +40,12 @@ struct OtherCameraPill: View {
 
 private struct OtherVitals: View {
     @ObservedObject var service: VitalsService
+    @ObservedObject var widget: VitalsWidgetModel
     let camera: CameraSettings
 
     var body: some View {
-        if let v = service.vitals(for: camera), v.sockActive {
+        // The floating card already shows them.
+        if !widget.floating, let v = service.vitals(for: camera), v.sockActive {
             if let hr = v.heartRate {
                 Label("\(hr)", systemImage: "heart.fill").foregroundStyle(VitalsField.heartRate.color(from: v))
             }

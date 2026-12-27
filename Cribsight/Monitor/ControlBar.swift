@@ -27,7 +27,7 @@ struct ControlBar: View {
             }
 
             GlassIconButton(systemName: vm.soundEvents.isEmpty ? "bell" : "bell.badge",
-                            label: "Sound history") {
+                            label: "History") {
                 onShowEvents()
             }
 

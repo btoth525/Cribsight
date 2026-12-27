@@ -28,6 +28,9 @@ struct LayoutSlot: Codable, Equatable, Identifiable {
         }
     }
 
+    /// Under the control bar, so the pane can't hold bottom controls of its own.
+    var touchesBottom: Bool { y + height > 0.9 }
+
     /// Clamp to the canvas and enforce a minimum size.
     mutating func normalize(minSize: Double = 0.12) {
         width = min(max(width, minSize), 1)

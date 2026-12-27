@@ -6,6 +6,8 @@ struct SettingsView: View {
     @ObservedObject var config: AppConfig
     @StateObject private var catalog = StreamCatalog()
     @StateObject private var owletProbe = VitalsService()
+    // Kept here until the sheet closes: saving letter by letter sent half-typed logins to Frigate.
+    @State private var username: String = ""
     @State private var password: String = ""
     @State private var showTour = false
     @State private var renamingID: UUID? = nil
@@ -15,13 +17,26 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                connectionSection
-                camerasSection
-                owletSection
-                layoutsSection
-                alertsSection
-                displaySection
-                helpSection
+                if HouseSetup.current == nil {
+                    plumbing
+                    alertsSection
+                    displaySection
+                    helpSection
+                } else {
+                    alertsSection
+                    displaySection
+                    helpSection
+                    Section {
+                        NavigationLink("Advanced") {
+                            Form { plumbing }
+                                .scrollContentBackground(.hidden)
+                                .background(Theme.canvas.ignoresSafeArea())
+                                .navigationTitle("Advanced")
+                        }
+                    } footer: {
+                        Text("Server, login, cameras and saved views. The cameras are already set up, so there's normally nothing to change.")
+                    }
+                }
             }
             .scrollContentBackground(.hidden)
             .background(Theme.canvas.ignoresSafeArea())
@@ -29,10 +44,7 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        config.frigatePassword = password
-                        dismiss()
-                    }
+                    Button("Done") { dismiss() }
                     .fontWeight(.semibold)
                 }
             }
@@ -56,13 +68,10 @@ struct SettingsView: View {
             }
             Button("Cancel", role: .cancel) { renamingID = nil }
         }
-        // Persist as the user types so the password survives a swipe-down dismiss
-        // (Done isn't the only way to leave this sheet).
-        .onChange(of: password) { _, newValue in
-            config.frigatePassword = newValue
-        }
+        .onDisappear { saveLogin() }     // Done and swiping down both end here
         .onAppear {
             config.settings.connection.mode = .frigate
+            username = config.settings.connection.username
             password = config.frigatePassword ?? ""
             // Refresh the available-cameras list so "Add camera" is ready to pick from.
             if catalog.names.isEmpty, config.settings.connection.isComplete, !password.isEmpty {
@@ -72,6 +81,20 @@ struct SettingsView: View {
                 owletProbe.update(settings: config.settings.owlet)
             }
         }
+    }
+
+    private func saveLogin() {
+        let name = username.trimmingCharacters(in: .whitespaces)
+        if !name.isEmpty, name != config.settings.connection.username { config.settings.connection.username = name }
+        if !password.isEmpty, password != config.frigatePassword { config.frigatePassword = password }
+    }
+
+    @ViewBuilder
+    private var plumbing: some View {
+        connectionSection
+        camerasSection
+        owletSection
+        layoutsSection
     }
 
     // MARK: Connection
@@ -87,7 +110,7 @@ struct SettingsView: View {
             }
             HStack {
                 Text("Username"); Spacer()
-                TextField("admin", text: $config.settings.connection.username)
+                TextField("admin", text: $username)
                     .multilineTextAlignment(.trailing)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
             }
@@ -105,7 +128,7 @@ struct SettingsView: View {
 
             Button {
                 Haptics.tap()
-                config.frigatePassword = password
+                saveLogin()
                 catalog.discover(connection: config.settings.connection, password: password)
             } label: {
                 HStack {
@@ -290,11 +313,13 @@ struct SettingsView: View {
         Section {
             Toggle("Cry / sound alerts", isOn: $config.settings.cryAlertsEnabled)
             Toggle("Play a chime on alert", isOn: $config.settings.cryChimeEnabled)
+            Toggle("Alarm if a camera drops out", isOn: $config.settings.lostAlarmEnabled)
+            Toggle("Keep listening when locked", isOn: $config.settings.listenInBackground)
             Toggle("Charger & battery alerts", isOn: $config.settings.batteryAlertsEnabled)
         } header: {
             Text("Alerts")
         } footer: {
-            Text("Charger alerts warn when the charger disconnects and when the battery runs low — handy for a wall-mounted monitor.")
+            Text("A muted camera still alerts, with a chime. Locked or in another app you hear the cameras, but there's no picture. Swipe Cribsight away to stop it.")
         }
     }
 
@@ -314,7 +339,7 @@ struct SettingsView: View {
             VStack(alignment: .leading) {
                 Text("Dim: \(Int(config.settings.nightMode.dim * 100))%")
                     .font(.caption).foregroundStyle(Theme.textSecondary)
-                Slider(value: $config.settings.nightMode.dim, in: 0...0.9)
+                Slider(value: $config.settings.nightMode.dim, in: 0...0.7)
             }
             VStack(alignment: .leading) {
                 Text("Warmth: \(Int(config.settings.nightMode.warmth * 100))%")

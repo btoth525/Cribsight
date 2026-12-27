@@ -318,7 +318,8 @@ final class BridgeGate: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         let base: String? = connection.mode == .frigate && connection.isComplete && !(password ?? "").isEmpty
             ? "\(connection.scheme)://\(connection.hostTrimmed):\(connection.frigatePort)" : nil
-        if base != frigateBase || connection.username != username || (password ?? "") != self.password {
+        let user = connection.username.trimmingCharacters(in: .whitespaces)
+        if base != frigateBase || user != username || (password ?? "") != self.password {
             token = nil
             skipUntil = .distantPast
             loginHoldUntil = .distantPast
@@ -328,7 +329,7 @@ final class BridgeGate: @unchecked Sendable {
         vitalsPort = owlet.vitalsPort
         controlPort = owlet.controlPort
         frigateBase = base
-        username = connection.username.trimmingCharacters(in: .whitespaces)
+        username = user
         self.password = password ?? ""
     }
 
@@ -362,10 +363,6 @@ final class BridgeGate: @unchecked Sendable {
         lock.lock(); skipUntil = Date().addingTimeInterval(seconds); lock.unlock()
     }
 
-    func forgetToken() {
-        lock.lock(); token = nil; lock.unlock()
-    }
-
     /// Drop `stale` only, so two cameras noticing the same expired token cause one new login.
     func forgetToken(_ stale: String) {
         lock.lock(); if token == stale { token = nil }; lock.unlock()
@@ -382,7 +379,8 @@ final class BridgeGate: @unchecked Sendable {
         waiters.append(completion)
         if loggingIn { lock.unlock(); return }
         loggingIn = true
-        let body = try? JSONSerialization.data(withJSONObject: ["user": username, "password": password])
+        let user = username, pass = password
+        let body = try? JSONSerialization.data(withJSONObject: ["user": user, "password": pass])
         lock.unlock()
 
         var request = URLRequest(url: url)
@@ -399,22 +397,33 @@ final class BridgeGate: @unchecked Sendable {
                     .first { $0.name == "frigate_token" }?.value
             }
             self.lock.lock()
-            self.token = found
             self.loggingIn = false
-            // A refused or unreachable login: stay off the door for five minutes (Frigate limits
-            // wrong-password attempts, and the vitals poll would spend them all).
+            guard self.frigateBase == frigateBase, self.username == user, self.password == pass else {
+                // The login was changed while this one was on its way: its answer says nothing
+                // about the new one.
+                let waiting = self.waiters
+                self.waiters = []
+                self.lock.unlock()
+                waiting.forEach { self.withToken($0) }
+                return
+            }
+            self.token = found
+            // No login: stay off the door for a moment, or for five minutes when it was refused
+            // (Frigate limits wrong-password attempts, and the vitals poll would spend them all).
             if found == nil {
-                self.skipUntil = Date().addingTimeInterval(300)
                 switch (response as? HTTPURLResponse)?.statusCode {
                 case 429:
                     self._loginProblem = "Frigate is limiting logins. Trying again shortly."
                     self.loginHoldUntil = Date().addingTimeInterval([2, 6, 20][min(self.busyLogins, 2)])
                     self.busyLogins += 1
+                    self.skipUntil = self.loginHoldUntil
                 case .some(let code) where code == 400 || code == 401 || code == 403:
                     self._loginProblem = "Frigate didn't accept the saved login. Check it in Settings."
                     self.loginHoldUntil = Date().addingTimeInterval(300)
+                    self.skipUntil = self.loginHoldUntil
                 default:
                     self._loginProblem = "Can't reach the camera server. Is this device on the home Wi-Fi?"
+                    self.skipUntil = Date().addingTimeInterval(10)
                 }
             } else {
                 self.skipUntil = .distantPast
@@ -480,7 +489,7 @@ final class BridgeGateProtocol: URLProtocol, @unchecked Sendable {
                 switch http.statusCode {
                 case 401, 403:
                     // The token ran out (they last a day): one fresh login, then give the door up.
-                    BridgeGate.shared.forgetToken()
+                    BridgeGate.shared.forgetToken(token)
                     if retried {
                         BridgeGate.shared.skip(for: 300)
                         self.direct(body: body)

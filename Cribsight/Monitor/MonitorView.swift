@@ -25,6 +25,7 @@ struct MonitorView: View {
     }
 
     private func showVitals(_ camera: CameraSettings) {
+        guard !vm.locked, !vm.editingLayout else { return }
         guard let dsn = vm.vitals.sock(for: camera)?.dsn else { return }
         vitalsSheet = VitalsSheet(dsn: dsn, title: camera.displayName)
     }
@@ -36,6 +37,15 @@ struct MonitorView: View {
 
     private var fisheyePane: PaneViewModel? {
         vm.panes.first(where: { $0.camera.isFisheye })
+    }
+
+    /// The fisheye whose framings sit above the control bar: the one in fullscreen, or one at the
+    /// bottom of the screen. Any other shows them in its own pane.
+    private var barFisheye: PaneViewModel? {
+        if let id = vm.fullscreenPaneID { return fisheyePane?.id == id ? fisheyePane : nil }
+        guard let pane = fisheyePane,
+              vm.activeLayout.slots.first(where: { $0.id == pane.id })?.touchesBottom == true else { return nil }
+        return pane
     }
 
     var body: some View {
@@ -73,6 +83,8 @@ struct MonitorView: View {
             }
         }
         .nightMode(enabled: vm.nightActive, dim: vm.nightDim, warmth: vm.nightWarmth)
+        // Outside the night dimming, and at the bottom, where they can't cover the baby's numbers.
+        .overlay(alignment: .bottom) { warnings }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .sheet(isPresented: $showSettings, onDismiss: { vm.applySettingsChange() }) {
@@ -103,6 +115,30 @@ struct MonitorView: View {
         }
     }
 
+    // MARK: Warnings
+
+    @ViewBuilder
+    private var warnings: some View {
+        VStack(spacing: 8) {
+            if !vm.lost.isEmpty {
+                LostBanner(lost: vm.lost, silenced: vm.alarmSilenced || !vm.config.settings.lostAlarmEnabled) { vm.silenceAlarm() }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            if let level = vm.onBattery {
+                Label("On battery · \(level)%", systemImage: level <= 20 ? "battery.25" : "battery.75")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(level <= 20 ? Theme.danger : Theme.warn)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .glassPill()
+                    .allowsHitTesting(false)
+            }
+        }
+        .padding(.bottom, !vm.controlsVisible ? 14 : barFisheye == nil ? 94 : 150)
+        .padding(.horizontal, 16)
+        .animation(.easeInOut(duration: 0.25), value: vm.controlsVisible)
+    }
+
     // MARK: Panes
 
     @ViewBuilder
@@ -115,6 +151,7 @@ struct MonitorView: View {
                                controlsVisible: vm.controlsVisible && !vm.locked,
                                interactive: !vm.locked,
                                vitalsService: vm.vitals,
+                               others: vm.panes.filter { $0.source.id != pane.source.id },
                                onToggleFullscreen: { vm.toggleFullscreen(pane.id) },
                                onToast: { vm.showToast($0) },
                                onShowVitals: { showVitals(pane.camera) },
@@ -142,17 +179,16 @@ struct MonitorView: View {
         } else if !vm.locked && vm.controlsVisible {
             VStack(spacing: 12) {
                 Spacer()
-                if let fisheye = fisheyePane,
-                   vm.fullscreenPaneID == nil || vm.fullscreenPaneID == fisheye.id {
-                    PresetPicker(pane: fisheye)
-                }
+                if let fisheye = barFisheye { PresetPicker(pane: fisheye) }
                 ControlBar(vm: vm,
                            onOpenSettings: { showSettings = true },
                            onSaveView: { showSaveView = true },
                            onShowEvents: { showSoundEvents = true })
             }
+            // Using the controls keeps them up.
+            .simultaneousGesture(TapGesture().onEnded { vm.scheduleControlsHide() })
             .padding(.bottom, 18)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .transition(.opacity)
         }
     }
 
@@ -190,6 +226,8 @@ struct MonitorView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
             .glassPill()
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { vm.setLocked(false) }
             .padding(.bottom, 18)
         }
     }

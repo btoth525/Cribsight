@@ -82,15 +82,16 @@ final class WebRTCClient: NSObject {
         pc.offer(for: offerConstraints) { [weak self] sdp, error in
             guard let self = self else { return }
             DispatchQueue.main.async {
+                guard self.peerConnection === pc else { return }   // an older attempt
                 if let error = error { self.fail("Offer failed: \(error.localizedDescription)"); return }
-                guard let sdp = sdp, self.peerConnection === pc else { return }
+                guard let sdp = sdp else { return }
                 pc.setLocalDescription(sdp) { [weak self] error in
                     guard let self = self else { return }
                     DispatchQueue.main.async {
+                        guard self.peerConnection === pc else { return }
                         if let error = error {
                             self.fail("setLocalDescription failed: \(error.localizedDescription)"); return
                         }
-                        guard self.peerConnection === pc else { return }
                         self.startGatheringFallback()
                     }
                 }
@@ -110,8 +111,12 @@ final class WebRTCClient: NSObject {
 
     func setMuted(_ muted: Bool) {
         isMuted = muted
-        remoteAudioTrack?.isEnabled = !muted
+        remoteAudioTrack?.source.volume = listeningGain
     }
+
+    /// Muted means turned down to 1% (-40 dB, inaudible), not off: WebRTC reports no level at all
+    /// for a disabled track, and a muted camera must still notice crying.
+    var listeningGain: Double { isMuted ? 0.01 : 1 }
 
     func statistics(_ completion: @escaping (RTCStatisticsReport) -> Void) {
         peerConnection?.statistics(completionHandler: completion)
@@ -178,11 +183,11 @@ final class WebRTCClient: NSObject {
                     pc.setRemoteDescription(answer) { [weak self] error in
                         guard let self = self else { return }
                         DispatchQueue.main.async {
+                            guard self.peerConnection === pc else { return }
                             if let error = error {
                                 self.fail("setRemoteDescription failed: \(error.localizedDescription)")
                                 return
                             }
-                            guard self.peerConnection === pc else { return }
                             self.captureRemoteTracks()
                         }
                     }
@@ -201,7 +206,8 @@ final class WebRTCClient: NSObject {
                 DispatchQueue.main.async { self.onVideoTrack?(video) }
             } else if let audio = track as? RTCAudioTrack {
                 remoteAudioTrack = audio
-                audio.isEnabled = !isMuted
+                audio.isEnabled = true
+                audio.source.volume = listeningGain
             }
         }
     }
@@ -233,7 +239,10 @@ extension WebRTCClient: RTCPeerConnectionDelegate {
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
         // Delegate runs on WebRTC's signaling thread; mutate state on main only.
-        DispatchQueue.main.async { [weak self] in self?.handleICE(newState) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.peerConnection === peerConnection else { return }   // an older attempt
+            self.handleICE(newState)
+        }
     }
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {

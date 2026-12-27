@@ -23,7 +23,31 @@ final class MonitorViewModel: ObservableObject {
         let id = UUID()
         let date: Date
         let cameraName: String
+        var what = "Sound detected"
     }
+
+    /// A camera that was working and has been gone for a while: shown, and heard, until it's back.
+    struct LostCamera: Identifiable, Equatable {
+        let id: UUID
+        let name: String
+        let problem: String
+        let since: Date
+    }
+    @Published private(set) var lost: [LostCamera] = []
+    @Published private(set) var alarmSilenced = false
+    /// Battery percentage while an iPad runs without its charger.
+    @Published private(set) var onBattery: Int?
+
+    private var watchTimer: Timer?
+    private let lostAfter: TimeInterval = 45
+    private var nextAlarm = Date.distantPast
+    private var alarmsPlayed = 0
+    private var listeningInBackground = false
+    private var nextFullRestart = Date.distantPast
+    private var fullRestartGap: TimeInterval = 60
+    /// The moon button, until the schedule next changes.
+    private var nightOverride: Bool?
+    private var scheduledNight: Bool?
 
     let config: AppConfig
 
@@ -53,6 +77,7 @@ final class MonitorViewModel: ObservableObject {
         Haptics.isEnabled = config.settings.hapticsEnabled
         rebuildPanes()
         evaluateNightMode()
+        AudioController.shared.onMediaReset = { [weak self] in self?.restartSources() }
     }
 
     /// Talk + lullaby actions against the Owlet bridge (nil if the bridge isn't set up).
@@ -75,20 +100,30 @@ final class MonitorViewModel: ObservableObject {
         evaluateNightMode()
         scheduleControlsHide()
         startBatteryMonitoring()
+        startWatch()
     }
 
     func stop() {
         sources.values.forEach { $0.stop() }
         vitals.stop(clear: true)
         nightTimer?.invalidate(); nightTimer = nil
+        stopWatch()
         UIApplication.shared.isIdleTimerDisabled = false
         AudioController.shared.deactivate()
     }
 
     func pauseForBackground() {
-        sources.values.forEach { $0.stop() }
-        vitals.stop()
+        vitals.stop(clear: true)
         nightTimer?.invalidate(); nightTimer = nil
+        // Locked, or another app in front: keep listening. iOS keeps the app running for as long
+        // as it's playing sound; pictures stop.
+        if config.settings.listenInBackground, sources.values.contains(where: { $0.isRunning && !$0.isMuted }) {
+            listeningInBackground = true
+            sources.values.forEach { $0.soundOnly = true }
+            return
+        }
+        sources.values.forEach { $0.stop() }
+        stopWatch()
         // Symmetric with resume: don't leak the keep-awake or audio session.
         UIApplication.shared.isIdleTimerDisabled = false
         AudioController.shared.deactivate()
@@ -98,10 +133,75 @@ final class MonitorViewModel: ObservableObject {
         guard config.settings.hasCompletedOnboarding, config.isConfigured else { return }
         AudioController.shared.activate()
         UIApplication.shared.isIdleTimerDisabled = config.settings.keepAwake
+        if listeningInBackground {
+            // Pictures can't be trusted to pick up where they stopped: connect again.
+            listeningInBackground = false
+            sources.values.forEach { $0.stop(); $0.soundOnly = false }
+        }
         startSources()
         vitals.update(settings: config.settings.owlet)
         startNightTimer()
         evaluateNightMode()
+        startWatch()
+    }
+
+    private func restartSources() {
+        for source in sources.values where source.isRunning { source.stop(); source.start() }
+    }
+
+    // MARK: Lost cameras
+
+    private func startWatch() {
+        watchTimer?.invalidate()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.watch() }
+        RunLoop.main.add(timer, forMode: .common)
+        watchTimer = timer
+    }
+
+    private func stopWatch() {
+        watchTimer?.invalidate(); watchTimer = nil
+        if !lost.isEmpty { lost = [] }
+        alarmSilenced = false
+        alarmsPlayed = 0
+    }
+
+    private func watch() {
+        let now = Date()
+        let gone: [LostCamera] = sources.values.compactMap { source in
+            // A muted camera's sound isn't being listened to, so its loss isn't worth waking anyone.
+            guard source.hasWorked, let trouble = source.trouble, let since = source.troubleSince,
+                  now.timeIntervalSince(since) >= lostAfter,
+                  !(source.isMuted && !trouble.hidesPicture) else { return nil }
+            return LostCamera(id: source.id, name: source.camera.displayName, problem: trouble.text, since: since)
+        }.sorted { $0.name < $1.name }
+
+        let before = Set(lost.map(\.id)), after = Set(gone.map(\.id))
+        if gone != lost { withAnimation { lost = gone } }
+        for camera in gone where !before.contains(camera.id) {
+            log(SoundEvent(date: camera.since, cameraName: camera.name, what: camera.problem))
+            alarmSilenced = false
+            alarmsPlayed = 0
+            nextAlarm = now
+        }
+        if gone.isEmpty {
+            if !before.isEmpty {
+                showToast("Back to normal")
+                alarmSilenced = false
+                alarmsPlayed = 0
+            }
+            return
+        }
+        if before.isSubset(of: after) == false { alarmsPlayed = 0 }
+        guard config.settings.lostAlarmEnabled, !alarmSilenced, alarmsPlayed < 10, now >= nextAlarm else { return }
+        AudioController.shared.playAlarm()
+        Haptics.alert()
+        alarmsPlayed += 1
+        nextAlarm = now.addingTimeInterval(30)
+    }
+
+    func silenceAlarm() {
+        alarmSilenced = true
+        Haptics.tap()
     }
 
     /// Every camera connects on its own and keeps retrying; signing in to Frigate happens inside
@@ -115,7 +215,7 @@ final class MonitorViewModel: ObservableObject {
     /// Create/refresh/remove `CameraSource`s so exactly the cameras used by the
     /// active layout have a live connection.
     private func ensureSources() {
-        let neededIDs = Set(config.activeLayout.slots.map { $0.cameraID })
+        let neededIDs = Set(config.activeLayout.slots.map { $0.cameraID })   // saved by `rebuildPanes`
 
         for (id, source) in sources where !neededIDs.contains(id) {
             source.stop()
@@ -137,6 +237,12 @@ final class MonitorViewModel: ObservableObject {
                     self?.recordSoundEvent(camera: name)
                     self?.showToast("Sound detected · \(name)")
                 }
+                source.onSpeakerStuck = { [weak self] in
+                    guard let self, Date() >= self.nextFullRestart else { return }
+                    self.nextFullRestart = Date().addingTimeInterval(self.fullRestartGap)
+                    self.fullRestartGap = min(self.fullRestartGap * 2, 900)
+                    self.restartSources()
+                }
                 source.onMuteChanged = { [weak self] id, muted in
                     guard let self,
                           let i = self.config.settings.cameras.firstIndex(where: { $0.id == id }) else { return }
@@ -150,9 +256,13 @@ final class MonitorViewModel: ObservableObject {
     /// Rebuild the per-slot panes to match the active layout, reusing sources and
     /// (when the slot set is unchanged) the existing panes.
     func rebuildPanes() {
+        // With no saved view this is a freshly made grid, with new ids each time it's asked for:
+        // save it, or the panes below never match the ones on screen.
+        let layout = config.activeLayout
+        if !config.settings.layouts.contains(layout) { config.saveLayout(layout) }
         ensureSources()
         let existing = Dictionary(panes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        panes = config.activeLayout.slots.compactMap { slot in
+        panes = layout.slots.compactMap { slot in
             guard let source = sources[slot.cameraID] else { return nil }
             // Reuse the pane for this slot if its camera is unchanged, so the
             // Metal view and current aim survive add/remove of other panes.
@@ -168,7 +278,8 @@ final class MonitorViewModel: ObservableObject {
             }
             return pane
         }
-        activeLayout = config.activeLayout
+        activeLayout = layout
+        if let id = fullscreenPaneID, !panes.contains(where: { $0.id == id }) { fullscreenPaneID = nil }
     }
 
     /// Apply edited settings coming back from the Settings sheet.
@@ -227,6 +338,7 @@ final class MonitorViewModel: ObservableObject {
         withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
             fullscreenPaneID = (fullscreenPaneID == id) ? nil : id
         }
+        if controlsVisible { scheduleControlsHide() }
         Haptics.tap()
     }
 
@@ -250,6 +362,8 @@ final class MonitorViewModel: ObservableObject {
     func scheduleControlsHide() {
         guard !editingLayout else { return }
         controlsHideWork?.cancel()
+        // VoiceOver has no way to tap an empty spot to bring them back.
+        guard !UIAccessibility.isVoiceOverRunning else { return }
         // User-tunable in Settings (Fast/Normal/Slow); 0 = keep controls up.
         let seconds = config.settings.controlsHideSeconds
         guard seconds > 0 else { return }
@@ -286,28 +400,35 @@ final class MonitorViewModel: ObservableObject {
 
     func evaluateNightMode() {
         let hour = Calendar.current.component(.hour, from: Date())
-        let active = config.settings.nightMode.isActive(hour: hour)
+        let scheduled = config.settings.nightMode.isActive(hour: hour)
+        if scheduled != scheduledNight {
+            scheduledNight = scheduled
+            nightOverride = nil
+        }
+        let active = nightOverride ?? scheduled
         if active != nightActive {
             withAnimation { nightActive = active }
         }
     }
 
     func toggleNight() {
-        config.settings.nightMode.trigger = nightActive ? .off : .on
+        nightOverride = !nightActive
         evaluateNightMode()
         Haptics.tap()
     }
 
-    var nightDim: Double { config.settings.nightMode.dim }
+    var nightDim: Double { min(config.settings.nightMode.dim, 0.7) }
     var nightWarmth: Double { config.settings.nightMode.warmth }
 
     // MARK: Sound events
 
     private func recordSoundEvent(camera: String) {
-        soundEvents.insert(SoundEvent(date: Date(), cameraName: camera), at: 0)
-        if soundEvents.count > 50 {
-            soundEvents.removeLast(soundEvents.count - 50)
-        }
+        log(SoundEvent(date: Date(), cameraName: camera))
+    }
+
+    private func log(_ event: SoundEvent) {
+        soundEvents.insert(event, at: 0)
+        if soundEvents.count > 200 { soundEvents.removeLast(soundEvents.count - 200) }
     }
 
     func clearSoundEvents() {
@@ -322,6 +443,7 @@ final class MonitorViewModel: ObservableObject {
     private func startBatteryMonitoring() {
         UIDevice.current.isBatteryMonitoringEnabled = true
         lastBatteryState = UIDevice.current.batteryState
+        updateOnBattery()
         guard batteryObservers.isEmpty else { return }
         let center = NotificationCenter.default
         for name in [UIDevice.batteryStateDidChangeNotification,
@@ -333,7 +455,16 @@ final class MonitorViewModel: ObservableObject {
         }
     }
 
+    private func updateOnBattery() {
+        let device = UIDevice.current
+        let show = device.userInterfaceIdiom == .pad && device.batteryState == .unplugged && device.batteryLevel >= 0
+            && config.settings.batteryAlertsEnabled
+        let level = show ? Int((device.batteryLevel * 100).rounded()) : nil
+        if level != onBattery { onBattery = level }
+    }
+
     private func batteryChanged() {
+        updateOnBattery()
         let device = UIDevice.current
         let state = device.batteryState
         // Track state transitions even while alerts are off, so re-enabling
@@ -350,12 +481,15 @@ final class MonitorViewModel: ObservableObject {
             if lastBatteryState == .charging || lastBatteryState == .full {
                 showToast("Charger disconnected · running on battery")
                 Haptics.alert()
+                AudioController.shared.playChime()
             } else if level <= 10, lowBatteryWarnedAt > 10 {
-                showToast("Battery low · \(level)% — plug in the charger")
+                showToast("Battery low · \(level)% · plug in the charger")
                 Haptics.alert()
+                AudioController.shared.playChime()
                 lowBatteryWarnedAt = 10
             } else if level <= 20, lowBatteryWarnedAt > 20 {
-                showToast("Battery at \(level)% · consider plugging in")
+                showToast("Battery at \(level)% · plug in the charger")
+                AudioController.shared.playChime()
                 lowBatteryWarnedAt = 20
             }
         case .charging, .full:

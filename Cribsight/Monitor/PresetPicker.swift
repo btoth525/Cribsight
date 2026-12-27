@@ -18,12 +18,13 @@ struct PresetPicker: View {
                     }
                     .foregroundStyle(isSelected(preset) ? Color.black : Theme.textPrimary)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                    .frame(minHeight: 44)
                     .background {
                         if isSelected(preset) {
                             Capsule(style: .continuous).fill(Theme.accent)
                         }
                     }
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }

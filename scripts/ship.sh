@@ -13,10 +13,12 @@ sed -i '' "s/CURRENT_PROJECT_VERSION = [0-9]*;/CURRENT_PROJECT_VERSION = $BUILD;
 sed -i '' "s/CURRENT_PROJECT_VERSION: \"[0-9]*\"/CURRENT_PROJECT_VERSION: \"$BUILD\"/" project.yml
 ARCH="build/Cribsight$BUILD.xcarchive"; LOG="build/ship$BUILD.log"; mkdir -p build
 echo "=== ARCHIVE build $BUILD ==="
+rm -rf "${ARCH:?}"
 "$XB" archive -project Cribsight.xcodeproj -scheme Cribsight -configuration Release \
   -destination "generic/platform=iOS" -xcconfig "$HOUSE" \
   -archivePath "$ARCH" -allowProvisioningUpdates > "$LOG" 2>&1 || true
 grep -E "error:|ARCHIVE SUCCEEDED|ARCHIVE FAILED" "$LOG" | sort -u | head -20
+grep -q "ARCHIVE SUCCEEDED" "$LOG" || { echo "ABORT: the archive failed"; exit 1; }
 PL="$ARCH/Products/Applications/Cribsight.app/Info.plist"
 GOT=$(plutil -extract CFBundleVersion raw "$PL")
 [ "$GOT" = "$BUILD" ] || { echo "ABORT: archive has build '$GOT', expected $BUILD"; exit 1; }

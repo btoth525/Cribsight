@@ -31,7 +31,7 @@ struct Vitals: Equatable {
     var movement: Int?
     var battery: Int?          // %
     var batteryMinutes: Int?
-    var signalStrength: Int?   // dBm
+    var signalStrength: Int?   // Owlet's own scale, higher is better
     var baseStationOn: Bool?
     var charging: Bool?
     // Room / camera
@@ -43,7 +43,30 @@ struct Vitals: Equatable {
     var sound: Bool?
     var wifiRSSI: Int?          // dBm
 
+    /// Alerts Owlet itself is raising right now, in words. Nothing here is judged by this app.
+    var alerts: [String] = []
+    var alertsPaused = false
+
     var sockActive: Bool { heartRate != nil || oxygen != nil }
+
+    /// Everything read from the baby, removed: for a sock on its charger or one that went quiet.
+    func withoutReadings() -> Vitals {
+        var v = self
+        v.heartRate = nil; v.oxygen = nil; v.oxygenAvg = nil
+        v.skinTemp = nil; v.sleepCode = nil; v.movement = nil
+        return v
+    }
+
+    private static let alertNames: [(key: String, text: String)] = [
+        ("LOW_OX_ALRT", "Low oxygen"), ("LOW_HR_ALRT", "Low heart rate"), ("HIGH_HR_ALRT", "High heart rate"),
+        ("HIGH_OX_ALRT", "High oxygen"), ("SOCK_DISCON_ALRT", "Sock disconnected"), ("SOCK_OFF", "Sock off"),
+        ("LOST_POWER_ALRT", "Base lost power"), ("LOW_BATT_ALRT", "Sock battery low")
+    ]
+
+    mutating func readAlerts(raw: [String: Any], sensors: [String: Any]) {
+        alerts = Self.alertNames.filter { Coerce.bool(raw[$0.key]) == true }.map { $0.text }
+        alertsPaused = Coerce.bool(sensors["alerts_paused"]) == true
+    }
 
     var sleepLabel: String? {
         switch sleepCode {
@@ -83,9 +106,10 @@ struct Vitals: Equatable {
     init() {}
 
     init(sensors d: [String: Any]) {
-        heartRate      = Coerce.int(d["heart_rate"])
-        oxygen         = Coerce.int(d["oxygen"])
-        oxygenAvg      = Coerce.int(d["oxygen_avg"])
+        // 0 and 255 are Owlet's "nothing", not readings.
+        heartRate      = Coerce.int(d["heart_rate"]).flatMap { $0 > 0 && $0 < 255 ? $0 : nil }
+        oxygen         = Coerce.int(d["oxygen"]).flatMap { (1...100).contains($0) ? $0 : nil }
+        oxygenAvg      = Coerce.int(d["oxygen_avg"]).flatMap { (1...100).contains($0) ? $0 : nil }
         skinTemp       = Coerce.double(d["skin_temperature"])
         sleepCode      = Coerce.int(d["sleep_state"])
         movement       = Coerce.int(d["movement"])
@@ -101,6 +125,7 @@ struct Vitals: Equatable {
         motion         = Coerce.bool(d["motion"])
         sound          = Coerce.bool(d["sound"])
         wifiRSSI       = Coerce.int(d["wifi_rssi"])
+        if charging == true { self = withoutReadings() }
     }
 }
 
@@ -131,10 +156,18 @@ struct VitalsSnapshot: Equatable {
 
     init(devices: [VitalsDevice]) { self.devices = devices }
 
+    func withoutReadings() -> VitalsSnapshot {
+        VitalsSnapshot(devices: devices.map {
+            VitalsDevice(dsn: $0.dsn, name: $0.name, kind: $0.kind, model: $0.model, sensors: $0.sensors.withoutReadings())
+        })
+    }
+
     init(json: [String: Any]) {
         let raw = (json["devices"] as? [[String: Any]]) ?? []
         devices = raw.map { d in
             let sensorDict = (d["sensors"] as? [String: Any]) ?? [:]
+            var sensors = Vitals(sensors: sensorDict)
+            sensors.readAlerts(raw: (d["raw_props"] as? [String: Any]) ?? [:], sensors: sensorDict)
             return VitalsDevice(
                 dsn: (d["dsn"] as? String) ?? (d["name"] as? String) ?? UUID().uuidString,
                 name: (d["name"] as? String) ?? "device",
@@ -142,7 +175,7 @@ struct VitalsSnapshot: Equatable {
                                                     model: d["model"] as? String,
                                                     sensors: sensorDict),
                 model: d["model"] as? String,
-                sensors: Vitals(sensors: sensorDict)
+                sensors: sensors
             )
         }
     }
@@ -196,6 +229,27 @@ enum Coerce {
     }
 }
 
+/// Notices when the bridge keeps answering with the same old data. It asks Owlet about every 15 s and
+/// stamps its answers, and a working sock's raw reading (pulse, movement, signal) never sits still.
+struct ReadingFreshness {
+    var stampLimit: TimeInterval = 75
+    var readingLimit: TimeInterval = 240
+    private var stamp: Double?
+    private var stampSince = Date()
+    private var reading: String?
+    private var readingSince = Date()
+
+    mutating func isStopped(json: [String: Any], now: Date) -> Bool {
+        let stamp = Coerce.double(json["ts"])
+        if stamp != self.stamp { self.stamp = stamp; stampSince = now }
+        let reading = ((json["devices"] as? [[String: Any]]) ?? [])
+            .compactMap { ($0["raw_props"] as? [String: Any])?["REAL_TIME_VITALS"] as? String }.joined()
+        if reading != self.reading { self.reading = reading; readingSince = now }
+        return (stamp != nil && now.timeIntervalSince(stampSince) > stampLimit)
+            || (!reading.isEmpty && now.timeIntervalSince(readingSince) > readingLimit)
+    }
+}
+
 /// Polls the Owlet bridge's `/api/vitals` and publishes the latest snapshot plus a
 /// short rolling history for the in-app charts. Shared by the monitor; starts and
 /// stops with the app lifecycle.
@@ -203,6 +257,8 @@ final class VitalsService: ObservableObject {
     @Published private(set) var snapshot: VitalsSnapshot?
     @Published private(set) var reachable = false
     @Published private(set) var history: [Sample] = []
+    /// The bridge answers, but its sock data stopped changing: the readings are taken off the screen.
+    @Published private(set) var readingsStopped = false
 
     struct Sample: Equatable {
         let date: Date
@@ -214,11 +270,16 @@ final class VitalsService: ObservableObject {
     /// Readings older than this are taken off the screen: an old heart rate must never look live.
     private let staleAfter: TimeInterval = 20
     private var lastGood = Date.distantPast
-    private let maxSamples = 600   // ~30 min @ 3s
+    private let historyWindow: TimeInterval = 30 * 60
+    private var freshness = ReadingFreshness()
+    /// Bumped by `stop`, so an answer from before it is ignored.
+    private var run = 0
+    private var asking = false
+    private var askedAt = Date.distantPast
 
     deinit {
         // Settings uses a throwaway instance as a connection probe; without this
-        // its 3s polling timer would outlive it in the main run loop forever.
+        // its polling timer would outlive it in the main run loop forever.
         timer?.invalidate()
     }
 
@@ -249,11 +310,15 @@ final class VitalsService: ObservableObject {
         if settings.isComplete { start() } else { stop(clear: true) }
     }
 
-    func start(interval: TimeInterval = 3) {
+    func start(interval: TimeInterval = 1) {
         guard settings.isComplete else { return }
         timer?.invalidate()
+        dropIfOld()
         poll()
-        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.poll() }
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.dropIfOld()
+            self?.poll()
+        }
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -261,6 +326,9 @@ final class VitalsService: ObservableObject {
     func stop(clear: Bool = false) {
         timer?.invalidate()
         timer = nil
+        run += 1
+        asking = false
+        freshness = ReadingFreshness()
         if clear {
             snapshot = nil
             reachable = false
@@ -268,27 +336,40 @@ final class VitalsService: ObservableObject {
         }
     }
 
+    /// An old heart rate must never look live, whatever the network is doing.
+    private func dropIfOld() {
+        guard Date().timeIntervalSince(lastGood) > staleAfter else { return }
+        if snapshot != nil { snapshot = nil }
+    }
+
     private func poll() {
+        let run = self.run
+        guard !asking || Date().timeIntervalSince(askedAt) > 7 else { return }   // one question at a time
         guard let url = URL(string: settings.vitalsURL) else { return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 6
+        asking = true
+        askedAt = Date()
         URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
             guard let self = self else { return }
             let ok = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
             let dict = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             DispatchQueue.main.async {
-                self.reachable = ok && dict != nil
-                guard ok, let dict else {
-                    if Date().timeIntervalSince(self.lastGood) > self.staleAfter { self.snapshot = nil }
-                    return
-                }
-                self.lastGood = Date()
-                let snap = VitalsSnapshot(json: dict)
+                guard run == self.run else { return }
+                self.asking = false
+                let reachable = ok && dict != nil
+                if reachable != self.reachable { self.reachable = reachable }
+                guard ok, let dict else { self.dropIfOld(); return }
+                let now = Date()
+                self.lastGood = now
+                var snap = VitalsSnapshot(json: dict)
+                let stopped = self.freshness.isStopped(json: dict, now: now)
+                if stopped != self.readingsStopped { self.readingsStopped = stopped }
+                if stopped { snap = snap.withoutReadings() }
                 self.snapshot = snap
-                self.history.append(Sample(date: Date(), snapshot: snap))
-                if self.history.count > self.maxSamples {
-                    self.history.removeFirst(self.history.count - self.maxSamples)
-                }
+                guard now.timeIntervalSince(self.history.last?.date ?? .distantPast) >= 3 else { return }
+                self.history.append(Sample(date: now, snapshot: snap))
+                self.history.removeAll { now.timeIntervalSince($0.date) > self.historyWindow }
             }
         }.resume()
     }

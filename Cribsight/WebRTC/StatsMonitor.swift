@@ -11,6 +11,9 @@ struct PaneStats: Equatable {
     /// How long this device holds pictures / sound before playing them, in ms.
     var videoDelayMs: Double = 0
     var audioDelayMs: Double = 0
+    /// Running totals: sound packets received, and sound samples handed to the speaker.
+    var audioPackets: Double = 0
+    var audioSamples: Double = 0
 
     var resolutionText: String {
         width > 0 && height > 0 ? "\(width)×\(height)" : "—"
@@ -82,8 +85,10 @@ final class StatsMonitor {
                 }
                 if kind == "audio" {
                     if let level = s.values["audioLevel"] as? Double {
-                        stats.audioLevel = level
+                        stats.audioLevel = level / (client?.listeningGain ?? 1)
                     }
+                    if let n = s.values["packetsReceived"] as? NSNumber { stats.audioPackets = n.doubleValue }
+                    if let n = s.values["totalSamplesReceived"] as? NSNumber { stats.audioSamples = n.doubleValue }
                 } else if kind == "video" {
                     if let fps = s.values["framesPerSecond"] as? Double { stats.fps = fps }
                     if let w = s.values["frameWidth"] as? Int { stats.width = w }

@@ -35,6 +35,11 @@ final class FrameSink: NSObject, RTCVideoRenderer {
         lock.unlock()
     }
 
+    /// Forget the last picture, so an old one can't stand in for a live one.
+    func clear() {
+        lock.lock(); pixelBuffer = nil; lastFrameTime = 0; lock.unlock()
+    }
+
     // MARK: Access
 
     var latest: (buffer: CVPixelBuffer, rotation: RTCVideoRotation)? {

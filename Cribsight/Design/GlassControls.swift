@@ -19,10 +19,10 @@ struct GlassIconButton: View {
                 .background {
                     if active { Circle().fill(tint) }
                 }
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .glassPill()
-        .contentShape(Circle())
 
         if let label {
             button.accessibilityLabel(label)

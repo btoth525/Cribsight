@@ -22,7 +22,7 @@ struct SoundEventsView: View {
                 }
             }
             .background(Theme.canvas.ignoresSafeArea())
-            .navigationTitle("Sound history")
+            .navigationTitle("Tonight")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if !vm.soundEvents.isEmpty {
@@ -49,7 +49,7 @@ struct SoundEventsView: View {
                 Text(event.cameraName)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
-                Text(event.date, format: .dateTime.weekday(.abbreviated).hour().minute())
+                Text("\(event.what) · \(event.date.formatted(.dateTime.weekday(.abbreviated).hour().minute()))")
                     .font(.caption)
                     .foregroundStyle(Theme.textTertiary)
             }
@@ -66,10 +66,10 @@ struct SoundEventsView: View {
             Image(systemName: "bell.slash")
                 .font(.system(size: 36, weight: .semibold))
                 .foregroundStyle(Theme.textTertiary)
-            Text("No sounds detected")
+            Text("Nothing to report")
                 .font(.headline)
                 .foregroundStyle(Theme.textPrimary)
-            Text("When Cribsight hears sustained crying or noise, it shows up here with the camera and time.")
+            Text("Crying, noise and any camera that dropped out show up here with the time.")
                 .font(.subheadline)
                 .foregroundStyle(Theme.textSecondary)
                 .multilineTextAlignment(.center)

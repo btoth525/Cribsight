@@ -48,6 +48,10 @@ struct AppSettings: Codable, Equatable {
     var cryChimeEnabled: Bool = false
     /// Toasts + haptics when the charger disconnects or the battery runs low.
     var batteryAlertsEnabled: Bool = true
+    /// Sound an alarm when a camera that was working has been gone for a while.
+    var lostAlarmEnabled: Bool = true
+    /// Keep the sound (and its alerts) going with the screen locked or another app open.
+    var listenInBackground: Bool = true
     /// UI-feedback haptics (taps, drags). Alert vibrations always play.
     var hapticsEnabled: Bool = true
     /// Seconds before the control bar auto-hides; 0 = never hide.
@@ -69,21 +73,23 @@ extension AppSettings {
     init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        if let v = try c.decodeIfPresent(ConnectionSettings.self, forKey: .connection) { connection = v }
-        if let v = try c.decodeIfPresent([CameraSettings].self, forKey: .cameras) { cameras = v }
-        if let v = try c.decodeIfPresent([PaneLayout].self, forKey: .layouts) { layouts = v }
-        if let v = try c.decodeIfPresent(UUID.self, forKey: .activeLayoutID) { activeLayoutID = v }
-        if let v = try c.decodeIfPresent(NightModeSettings.self, forKey: .nightMode) { nightMode = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .cryAlertsEnabled) { cryAlertsEnabled = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .cryChimeEnabled) { cryChimeEnabled = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .batteryAlertsEnabled) { batteryAlertsEnabled = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) { hapticsEnabled = v }
-        if let v = try c.decodeIfPresent(Double.self, forKey: .controlsHideSeconds) { controlsHideSeconds = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .keepAwake) { keepAwake = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) { hasCompletedOnboarding = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .hasSeenTour) { hasSeenTour = v }
-        if let v = try c.decodeIfPresent(OwletBridgeSettings.self, forKey: .owlet) { owlet = v }
-        if let v = try c.decodeIfPresent(Int.self, forKey: .houseVersion) { houseVersion = v }
+        if let v = (try? c.decodeIfPresent(ConnectionSettings.self, forKey: .connection)) ?? nil { connection = v }
+        if let v = (try? c.decodeIfPresent([CameraSettings].self, forKey: .cameras)) ?? nil { cameras = v }
+        if let v = (try? c.decodeIfPresent([PaneLayout].self, forKey: .layouts)) ?? nil { layouts = v }
+        if let v = (try? c.decodeIfPresent(UUID.self, forKey: .activeLayoutID)) ?? nil { activeLayoutID = v }
+        if let v = (try? c.decodeIfPresent(NightModeSettings.self, forKey: .nightMode)) ?? nil { nightMode = v }
+        if let v = (try? c.decodeIfPresent(Bool.self, forKey: .cryAlertsEnabled)) ?? nil { cryAlertsEnabled = v }
+        if let v = (try? c.decodeIfPresent(Bool.self, forKey: .cryChimeEnabled)) ?? nil { cryChimeEnabled = v }
+        if let v = (try? c.decodeIfPresent(Bool.self, forKey: .batteryAlertsEnabled)) ?? nil { batteryAlertsEnabled = v }
+        if let v = (try? c.decodeIfPresent(Bool.self, forKey: .lostAlarmEnabled)) ?? nil { lostAlarmEnabled = v }
+        if let v = (try? c.decodeIfPresent(Bool.self, forKey: .listenInBackground)) ?? nil { listenInBackground = v }
+        if let v = (try? c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled)) ?? nil { hapticsEnabled = v }
+        if let v = (try? c.decodeIfPresent(Double.self, forKey: .controlsHideSeconds)) ?? nil { controlsHideSeconds = v }
+        if let v = (try? c.decodeIfPresent(Bool.self, forKey: .keepAwake)) ?? nil { keepAwake = v }
+        if let v = (try? c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding)) ?? nil { hasCompletedOnboarding = v }
+        if let v = (try? c.decodeIfPresent(Bool.self, forKey: .hasSeenTour)) ?? nil { hasSeenTour = v }
+        if let v = (try? c.decodeIfPresent(OwletBridgeSettings.self, forKey: .owlet)) ?? nil { owlet = v }
+        if let v = (try? c.decodeIfPresent(Int.self, forKey: .houseVersion)) ?? nil { houseVersion = v }
     }
 }
 
@@ -135,7 +141,15 @@ final class AppConfig: ObservableObject {
         #if DEBUG
         if HouseSetup.testHost != nil { settings.houseVersion = 0 }
         #endif
-        if settings.houseVersion < HouseSetup.version { house.apply(to: &settings) }
+        if settings.houseVersion < 1 {
+            house.apply(to: &settings)
+        } else if settings.houseVersion < HouseSetup.version {
+            // The moon button used to switch the schedule off for good.
+            if settings.houseVersion < 2 { settings.nightMode.trigger = .scheduled }
+            house.putBabyOnBottom(in: &settings)
+            settings.houseVersion = HouseSetup.version
+        }
+        if settings.connection.hostTrimmed.isEmpty { settings.connection.host = house.host }
         if house.hasLogin, settings.connection.username == house.username, frigatePassword != house.password {
             frigatePassword = house.password
         }
@@ -150,7 +164,8 @@ final class AppConfig: ObservableObject {
     /// The cameras are built in but this device has never signed in.
     var needsHouseLogin: Bool {
         HouseSetup.current != nil && settings.houseVersion > 0
-            && (!settings.connection.isComplete || (frigatePassword ?? "").isEmpty)
+            && (settings.connection.username.trimmingCharacters(in: .whitespaces).isEmpty
+                || (frigatePassword ?? "").isEmpty)
     }
 
     private func persist() {

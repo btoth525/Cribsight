@@ -28,7 +28,7 @@ enum PaneConnectionState: Equatable {
 
     var label: String {
         switch self {
-        case .idle: return "Idle"
+        case .idle: return "Connecting…"
         case .connecting: return "Connecting…"
         case .live: return "Live"
         case .reconnecting: return "Reconnecting…"

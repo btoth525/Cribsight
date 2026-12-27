@@ -73,7 +73,7 @@ final class WebSocketSignaling: NSObject, Signaling {
         let task = URLSession.shared.webSocketTask(with: request)
         self.task = task
         task.resume()
-        receiveLoop(gen)
+        receiveLoop(task, gen)
         send(["type": "webrtc/offer", "value": offer], gen)
 
         DispatchQueue.main.async { [weak self] in
@@ -105,14 +105,13 @@ final class WebSocketSignaling: NSObject, Signaling {
         }
     }
 
-    private func receiveLoop(_ gen: Int) {
-        let task = self.task
-        task?.receive { [weak self] result in
+    private func receiveLoop(_ task: URLSessionWebSocketTask, _ gen: Int) {
+        task.receive { [weak self] result in
             guard let self = self else { return }
             switch result {
             case .failure(let error):
                 // The token ran out (they last a day) or was revoked: sign in again next try.
-                if let code = (task?.response as? HTTPURLResponse)?.statusCode, code == 401 || code == 403 {
+                if let code = (task.response as? HTTPURLResponse)?.statusCode, code == 401 || code == 403 {
                     DispatchQueue.main.async {
                         if gen == self.generation, let stale = self.tokenInUse { BridgeGate.shared.forgetToken(stale) }
                     }
@@ -120,7 +119,7 @@ final class WebSocketSignaling: NSObject, Signaling {
                 self.resolve(gen, .failure(SignalingError.network(error.localizedDescription)))
             case .success(let message):
                 self.handle(message, gen)
-                self.receiveLoop(gen)
+                self.receiveLoop(task, gen)
             }
         }
     }

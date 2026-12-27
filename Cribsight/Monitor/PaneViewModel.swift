@@ -29,6 +29,7 @@ final class PaneViewModel: ObservableObject, Identifiable {
     var stats: PaneStats { source.stats }
     var isMuted: Bool { source.isMuted }
     var cryActive: Bool { source.cryActive }
+    var trouble: CameraSource.Trouble? { source.trouble }
 
     init(slotID: UUID, source: CameraSource, initialView: SlotView?) {
         self.id = slotID

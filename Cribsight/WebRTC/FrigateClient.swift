@@ -42,8 +42,8 @@ final class FrigateClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["user": username, "password": password])
 
-        session.dataTask(with: req) { [weak self] _, response, error in
-            guard let self = self else { return }
+        // `self` is kept until the answer arrives: the sign-in screen doesn't hold on to this client.
+        session.dataTask(with: req) { _, response, error in
             if let error = error {
                 completion(.failure(SignalingError.network(error.localizedDescription))); return
             }
@@ -51,8 +51,13 @@ final class FrigateClient {
                 completion(.failure(SignalingError.empty)); return
             }
             guard (200..<300).contains(http.statusCode) else {
-                completion(.failure(http.statusCode == 401 ? SignalingError.auth
-                                                            : SignalingError.http(http.statusCode)))
+                let problem: SignalingError
+                switch http.statusCode {
+                case 400, 401, 403: problem = .network("That username or password isn't right.")
+                case 429: problem = .network("Too many tries. Wait a minute, then try again.")
+                default: problem = .http(http.statusCode)
+                }
+                completion(.failure(problem))
                 return
             }
             self.setToken(self.extractToken(from: http, url: url))

@@ -13,13 +13,21 @@ struct CameraPaneView: View {
     /// Live vitals source for the Baby Mode HUD (the overlay observes it directly so
     /// polling refreshes only the pill, not the video). Nil hides the HUD.
     var vitalsService: VitalsService? = nil
+    /// Fullscreen: the cameras that aren't showing, so nothing about them goes unseen.
+    var others: [PaneViewModel] = []
+    /// Show the fisheye's saved framings inside the pane.
+    var showsPresets = false
     var onToggleFullscreen: () -> Void
     var onToast: (String) -> Void
     var onShowVitals: (() -> Void)? = nil
     /// Open the talk + lullaby controls (Owlet-bridge cameras only).
     var onBabyControls: (() -> Void)? = nil
 
+    // Which gesture the running totals belong to: SwiftUI can drop a gesture without ending it, and
+    // the next one must not start from the old one's leftovers.
+    @State private var dragStart: CGPoint?
     @State private var lastDrag: CGSize = .zero
+    @State private var pinchStart: CGPoint?
     @State private var lastZoom: CGFloat = 1
 
     private var corner: CGFloat { isFullscreen ? 0 : Theme.paneCornerRadius }
@@ -38,7 +46,7 @@ struct CameraPaneView: View {
                         .allowsHitTesting(false)
                 }
 
-                if !pane.connectionState.isLive {
+                if pane.trouble?.hidesPicture == true {
                     offlineVeil
                 }
 
@@ -69,7 +77,9 @@ struct CameraPaneView: View {
         // Vitals and buttons side by side need the room; on a phone the buttons go underneath, so
         // her heart rate and oxygen stay readable.
         let hasVitals = pane.camera.babyMode && vitalsService != nil
-        let controlsBelow = hasVitals && geo.size.width < 560
+        let roomy = geo.size.width >= 700 && geo.size.height >= 300
+        let narrow = geo.size.width < 560
+        let controlsBelow = hasVitals && narrow
         return VStack {
             // Top: label (left), and status + per-pane controls (right). Keeping the
             // controls up here means they never collide with the global control bar
@@ -77,19 +87,21 @@ struct CameraPaneView: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 8) {
                     labelBadge
-                    if pane.camera.babyMode, let vitalsService {
-                        VitalsOverlay(service: vitalsService, camera: pane.camera) { onShowVitals?() }
-                            .transition(.opacity)
-                    }
+                    if !narrow { vitals(large: roomy) }
+                    if !narrow { otherPills }
                 }
+                .layoutPriority(narrow ? 0 : 1)
                 Spacer()
                 VStack(alignment: .trailing, spacing: 8) {
                     statusBadge
                     if controlsVisible && !controlsBelow {
                         quickControls(geo: geo)
-                            .transition(.move(edge: .top).combined(with: .opacity))
+                            .transition(.opacity)     // no sliding: a button must be where the finger lands
                     }
                 }
+            }
+            if narrow {     // the full width, so the numbers can be big
+                vitals(large: false).frame(maxWidth: .infinity, alignment: .leading)
             }
             if controlsVisible && controlsBelow {
                 HStack {
@@ -98,14 +110,54 @@ struct CameraPaneView: View {
                 }
                 .transition(.opacity)
             }
+            // A row of its own on a phone: beside the buttons it would push them off the screen.
+            if narrow && !others.isEmpty {
+                VStack(alignment: .leading, spacing: 8) { otherPills }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             Spacer()
+            if controlsVisible && showsPresets && pane.camera.isFisheye {
+                PresetPicker(pane: pane).transition(.opacity)
+            }
             HStack {
-                VUMeter(level: min(1, pane.stats.audioLevel * 6))
-                    .opacity(pane.isMuted ? 0.4 : 1)
+                if pane.isMuted {
+                    note("Muted", icon: "speaker.slash.fill")
+                } else {
+                    VUMeter(level: min(1, pane.stats.audioLevel * 6))
+                }
+                if let trouble = pane.trouble, !trouble.hidesPicture {
+                    note(trouble.text, icon: "exclamationmark.triangle.fill")
+                }
                 Spacer()
             }
         }
         .animation(.easeInOut(duration: 0.25), value: controlsVisible)
+    }
+
+    @ViewBuilder
+    private func vitals(large: Bool) -> some View {
+        if pane.camera.babyMode, let vitalsService {
+            VitalsOverlay(service: vitalsService, camera: pane.camera, large: large) { onShowVitals?() }
+                .transition(.opacity)
+        }
+    }
+
+    private var otherPills: some View {
+        ForEach(others) { other in
+            OtherCameraPill(pane: other, service: vitalsService) { onToggleFullscreen() }
+        }
+    }
+
+    private func note(_ text: String, icon: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+            Text(text)
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(Theme.warn)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .glassPill()
     }
 
     private var labelBadge: some View {
@@ -124,10 +176,10 @@ struct CameraPaneView: View {
 
     private var statusBadge: some View {
         HStack(spacing: 6) {
-            Text(pane.connectionState.label)
+            Text(statusText)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(statusColor)
-            if pane.connectionState.isLive && pane.stats.fps > 0 {
+            if statusText == "Live" && pane.stats.fps > 0 {
                 Text("· \(Int(pane.stats.fps)) fps")
                     .font(.caption2)
                     .foregroundStyle(Theme.textSecondary)
@@ -145,28 +197,28 @@ struct CameraPaneView: View {
         return HStack(spacing: 8) {
             if !tiny {
                 GlassIconButton(systemName: pane.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                                active: !pane.isMuted, size: 40,
+                                active: !pane.isMuted, size: 44,
                                 label: pane.isMuted ? "Unmute" : "Mute") {
                     pane.toggleMute()
                 }
             }
             if !tiny && pane.camera.bridgeName != nil && onBabyControls != nil {
-                GlassIconButton(systemName: "music.mic", size: 40, label: "Sound machine") {
+                GlassIconButton(systemName: "music.mic", size: 44, label: "Sound machine") {
                     onBabyControls?()
                 }
             }
             if !compact {
-                GlassIconButton(systemName: "arrow.counterclockwise", size: 40, label: "Reset view") {
+                GlassIconButton(systemName: "arrow.counterclockwise", size: 44, label: "Reset view") {
                     pane.resetView()
                 }
             }
             if !compact {
-                GlassIconButton(systemName: "camera.fill", size: 40, label: "Save snapshot") {
+                GlassIconButton(systemName: "camera.fill", size: 44, label: "Save snapshot") {
                     takeSnapshot(size: geo.size)
                 }
             }
             GlassIconButton(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                            size: 40,
+                            size: 44,
                             label: isFullscreen ? "Exit fullscreen" : "Fullscreen") {
                 onToggleFullscreen()
             }
@@ -192,7 +244,7 @@ struct CameraPaneView: View {
                 } else {
                     ProgressView()
                         .tint(Theme.accent)
-                    Text(pane.connectionState.label)
+                    Text(pane.connectionState.isLive ? "Waiting for the picture…" : pane.connectionState.label)
                         .font(.headline)
                         .foregroundStyle(Theme.textPrimary)
                 }
@@ -201,9 +253,14 @@ struct CameraPaneView: View {
         .allowsHitTesting(false)
     }
 
+    /// "Live" only when a picture is really arriving.
+    private var statusText: String {
+        pane.connectionState.isLive && pane.trouble == .picture ? "No picture" : pane.connectionState.label
+    }
+
     private var statusColor: Color {
         switch pane.connectionState {
-        case .live: return Theme.live
+        case .live: return pane.trouble == nil ? Theme.live : Theme.warn
         case .connecting, .reconnecting: return Theme.warn
         case .failed: return Theme.danger
         case .idle: return Theme.textTertiary
@@ -231,14 +288,18 @@ struct CameraPaneView: View {
     // MARK: Gestures
 
     private func dragGesture(_ size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 2)
+        DragGesture(minimumDistance: 8)     // a shaky tap is still a tap
             .onChanged { value in
+                if dragStart != value.startLocation {
+                    dragStart = value.startLocation
+                    lastDrag = value.translation
+                }
                 let dx = Float((value.translation.width - lastDrag.width) / max(1, size.width))
                 let dy = Float((value.translation.height - lastDrag.height) / max(1, size.height))
                 lastDrag = value.translation
                 pane.applyDrag(dx: dx, dy: dy, view: Self.aspect(size))
             }
-            .onEnded { _ in lastDrag = .zero; pane.endInteraction() }
+            .onEnded { _ in dragStart = nil; pane.endInteraction() }
     }
 
     private static func aspect(_ size: CGSize) -> Float { Float(max(1, size.width) / max(1, size.height)) }
@@ -246,12 +307,16 @@ struct CameraPaneView: View {
     private func magnifyGesture(_ size: CGSize) -> some Gesture {
         MagnifyGesture()
             .onChanged { value in
+                if pinchStart != value.startLocation {
+                    pinchStart = value.startLocation
+                    lastZoom = 1
+                }
                 let delta = value.magnification / max(0.01, lastZoom)
                 lastZoom = value.magnification
                 pane.applyZoom(Float(delta),
                                at: SIMD2(Float(value.startAnchor.x), Float(value.startAnchor.y)),
                                view: Self.aspect(size))
             }
-            .onEnded { _ in lastZoom = 1; pane.endInteraction() }
+            .onEnded { _ in pinchStart = nil; pane.endInteraction() }
     }
 }

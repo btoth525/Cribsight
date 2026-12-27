@@ -6,8 +6,9 @@ import Foundation
 /// Info.plist. Without it every value is empty, `current` is nil and the app behaves like a normal
 /// install: onboarding, pick your cameras.
 struct HouseSetup {
-    /// Bump to re-apply the preset (cameras + stacked view) to phones that already have it.
-    static let version = 1
+    /// 1 = cameras + stacked view. 2 = night schedule back on. 3 = baby on the bottom
+    /// (see `AppConfig.applyHouseSetup`).
+    static let version = 3
 
     let host: String
     /// Optional: with both set even a brand-new device opens straight to the cameras.
@@ -39,11 +40,16 @@ struct HouseSetup {
 
     #if DEBUG
     static let testHost = UserDefaults.standard.string(forKey: "cribTestHost")   // -cribTestHost <host>
+    /// -cribTestDrop <seconds>: the baby's picture "freezes" that long after connecting.
+    static let testDrop: TimeInterval? = {
+        let value = UserDefaults.standard.double(forKey: "cribTestDrop")
+        return value > 0 ? value : nil
+    }()
     #endif
 
     var hasLogin: Bool { !username.isEmpty && !password.isEmpty }
 
-    /// The two cameras, baby on top.
+    /// The two cameras, top to bottom: the baby is on the bottom.
     func cameras() -> [CameraSettings] {
         var baby = CameraSettings.blank()
         baby.displayName = babyName
@@ -63,7 +69,27 @@ struct HouseSetup {
         kid.dewarp.lensFOVDegrees = 190
         kid.dewarp.defaultOrientation = ViewPreset.house[0].orientation
         kid.presets = ViewPreset.house
-        return [baby, kid]
+        return [kid, baby]
+    }
+
+    /// A view that still has the baby stacked above the other camera is turned over. How each
+    /// camera is aimed, and any other arrangement, is left alone.
+    func putBabyOnBottom(in settings: inout AppSettings) {
+        guard let baby = settings.cameras.first(where: { $0.streamName == babyStream })?.id,
+              let kid = settings.cameras.first(where: { $0.streamName == kidStream })?.id else { return }
+        for i in settings.layouts.indices {
+            let slots = settings.layouts[i].slots
+            guard slots.count == 2, slots[0].cameraID == baby, slots[1].cameraID == kid,
+                  slots[0].y + slots[0].height <= slots[1].y + 0.02 else { continue }
+            var top = slots[1], bottom = slots[0]
+            top.y = 0
+            bottom.y = 1 - bottom.height
+            settings.layouts[i].slots = [top, bottom]
+        }
+        if let b = settings.cameras.firstIndex(where: { $0.id == baby }),
+           let k = settings.cameras.firstIndex(where: { $0.id == kid }), b < k {
+            settings.cameras.swapAt(b, k)
+        }
     }
 
     /// Put the preset into `settings`. Everything unrelated (night mode, alerts…) is kept.
@@ -79,6 +105,7 @@ struct HouseSetup {
         let layout = PaneLayout.rows(cameraIDs: settings.cameras.map { $0.id })
         settings.layouts = [layout]
         settings.activeLayoutID = layout.id
+        settings.nightMode.trigger = .scheduled
         settings.hasCompletedOnboarding = true
         settings.hasSeenTour = true
         settings.houseVersion = Self.version

@@ -16,6 +16,13 @@ final class ReconnectController {
     /// recovers a `.disconnected` pair on its own, so don't tear down instantly.
     var recoveryGrace: TimeInterval = 3
 
+    /// Off while the app is in the background: pictures stop there, and the sound must not be
+    /// torn down because of it.
+    var watchesPicture = true
+    /// A connection attempt that neither succeeds nor fails is started over after this.
+    var connectTimeout: TimeInterval = 30
+    private var connectingSince = Date()
+
     private(set) var isActive = false
     private var attempt = 0
     /// Consecutive watchdog stalls (live but no frames). Drives a growing backoff so
@@ -67,6 +74,7 @@ final class ReconnectController {
     /// Feed connection-state changes from the client.
     func noteState(_ state: PaneConnectionState) {
         if state.isLive && !lastState.isLive { liveSince = Date() }
+        if case .connecting = state { connectingSince = Date() }
         lastState = state
         switch state {
         case .live:
@@ -106,6 +114,13 @@ final class ReconnectController {
         watchdogTimer?.invalidate()
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             guard let self = self, self.isActive else { return }
+            if case .connecting = self.lastState, self.retryTimer == nil,
+               Date().timeIntervalSince(self.connectingSince) > self.connectTimeout {
+                self.connectingSince = Date()
+                self.client?.connect()
+                return
+            }
+            guard self.watchesPicture else { return }
             // Only police a connection we believe is live; otherwise the backoff
             // path already owns recovery.
             guard self.lastState.isLive else { return }

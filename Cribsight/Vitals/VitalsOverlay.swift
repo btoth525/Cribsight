@@ -7,6 +7,8 @@ import SwiftUI
 struct VitalsOverlay: View {
     @ObservedObject var service: VitalsService
     let camera: CameraSettings
+    /// On a big pane the pulse and oxygen are sized to be read from across the room.
+    var large = false
     var onTap: () -> Void
 
     /// Wrap onto a new row after this many metrics so the pill never runs off a tile.
@@ -26,21 +28,30 @@ struct VitalsOverlay: View {
             Group {
                 VStack(alignment: .leading, spacing: 6) {
                     if let vitals = service.vitals(for: camera) {
+                        ForEach(owletAlerts, id: \.self) { alertRow($0) }
                         if let note = sockNote { noteRow(note) }
                         // With the sock off, its readings are only dashes: show the room's instead.
                         let shown = sockNote == nil ? fields : fields.filter { $0.isRoom }
-                        ForEach(Array(rows(shown).enumerated()), id: \.offset) { _, row in
-                            HStack(spacing: 10) {
-                                ForEach(row) { stat($0, vitals) }
+                        if large {
+                            bigNumbers(shown, vitals)
+                        } else {
+                            ForEach(Array(rows(shown).enumerated()), id: \.offset) { _, row in
+                                // The biggest size at which every number shows in full.
+                                ViewThatFits(in: .horizontal) {
+                                    statRow(row, vitals, main: 28).fixedSize()
+                                    statRow(row, vitals, main: 21).fixedSize()
+                                    statRow(row, vitals, main: 16).fixedSize()
+                                    statRow(row, vitals, main: 16)
+                                }
                             }
                         }
                     } else {
                         noteRow(service.reachable ? "Waiting for Owlet…" : "Owlet not connected")
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .glassCard(cornerRadius: 18)
+                .padding(.horizontal, large ? 18 : 12)
+                .padding(.vertical, large ? 12 : 8)
+                .glassCard(cornerRadius: large ? 24 : 18)
             }
             .contentShape(Rectangle())
             .onTapGesture { onTap() }
@@ -55,24 +66,108 @@ struct VitalsOverlay: View {
         guard let sock = service.sock(for: camera)?.sensors else { return "No sock found" }
         if sock.sockActive { return nil }
         if sock.charging == true { return "Sock charging" + (sock.battery.map { " · \($0)%" } ?? "") }
+        if service.readingsStopped { return "No new readings from Owlet" }
+        if sock.baseStationOn == false { return "Owlet base is off" }
         return "Sock not reading"
+    }
+
+    /// What Owlet itself is warning about. Not on the charger, where "sock off" is no news.
+    private var owletAlerts: [String] {
+        guard let sock = service.sock(for: camera)?.sensors, sock.charging != true else { return [] }
+        return sock.alerts.map { "Owlet: \($0)" } + (sock.alertsPaused ? ["Owlet alerts are paused"] : [])
+    }
+
+    private func alertRow(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .font((large ? Font.title3 : .callout).weight(.bold))
+            .foregroundStyle(Theme.danger)
     }
 
     private func noteRow(_ text: String) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: "heart.slash").font(.caption.weight(.semibold)).foregroundStyle(Theme.warn)
-            Text(text).font(.callout.weight(.semibold)).foregroundStyle(Theme.textPrimary)
+            Image(systemName: "heart.slash").font((large ? Font.title3 : .caption).weight(.semibold)).foregroundStyle(Theme.warn)
+            Text(text).font((large ? Font.title2 : .callout).weight(.semibold)).foregroundStyle(Theme.textPrimary)
         }
     }
 
-    private func stat(_ field: VitalsField, _ vitals: Vitals) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon(field, vitals))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(field.color(from: vitals))
+    // MARK: Big pane
+
+    /// Pulse and oxygen to read from across the room, each with its name, then the rest in words.
+    @ViewBuilder
+    private func bigNumbers(_ shown: [VitalsField], _ vitals: Vitals) -> some View {
+        let main = shown.filter { $0 == .heartRate || $0 == .oxygen }
+        let rest = shown.filter { !main.contains($0) }
+        if !main.isEmpty {
+            HStack(spacing: 28) {
+                ForEach(main) { bigStat($0, vitals) }
+            }
+        }
+        Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 6) {
+            ForEach(Array(stride(from: 0, to: rest.count, by: 2)), id: \.self) { i in
+                GridRow {
+                    worded(rest[i], vitals)
+                    if i + 1 < rest.count { worded(rest[i + 1], vitals) }
+                }
+            }
+        }
+    }
+
+    private func bigStat(_ field: VitalsField, _ vitals: Vitals) -> some View {
+        let color = field.color(from: vitals)
+        let odd = color == Theme.warn || color == Theme.danger
+        return VStack(alignment: .leading, spacing: 0) {
+            Label(field.label, systemImage: odd ? "exclamationmark.triangle.fill" : field.icon)
+                .font(.headline)
+                .foregroundStyle(color)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(field.value(from: vitals) ?? "—")
+                    .font(.system(size: 68, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(odd ? color : Theme.textPrimary)
+                Text(field.unit).font(.title3.weight(.semibold)).foregroundStyle(Theme.textSecondary)
+            }
+        }
+        .lineLimit(1)
+        .fixedSize()
+    }
+
+    private func worded(_ field: VitalsField, _ vitals: Vitals) -> some View {
+        let value = field.value(from: vitals)
+        let text: String = switch field {
+        case .sleep: vitals.sleepLabel ?? "Sleep —"
+        case .battery: "Sock " + (value.map { $0 + "%" } ?? "—")
+        case .roomTemp: "Room " + (value.map { $0 + "°" } ?? "—")
+        default: field.label + " " + (value.map { $0 + field.unit } ?? "—")
+        }
+        return Label {
+            Text(text).foregroundStyle(Theme.textPrimary)
+        } icon: {
+            Image(systemName: icon(field, vitals)).foregroundStyle(field.color(from: vitals))
+        }
+        .font(.title3.weight(.semibold).monospacedDigit())
+        .lineLimit(1)
+        .fixedSize()
+    }
+
+    // MARK: Small pane
+
+    private func statRow(_ row: [VitalsField], _ vitals: Vitals, main: CGFloat) -> some View {
+        HStack(spacing: 10) {
+            ForEach(row) { stat($0, vitals, main: main) }
+        }
+    }
+
+    private func stat(_ field: VitalsField, _ vitals: Vitals, main: CGFloat) -> some View {
+        let big = field == .heartRate || field == .oxygen
+        let color = field.color(from: vitals)
+        // Out of the usual range, the number itself changes colour, with a sign beside it.
+        let odd = color == Theme.warn || color == Theme.danger
+        return HStack(spacing: big ? 5 : 4) {
+            Image(systemName: odd && field != .battery ? "exclamationmark.triangle.fill" : icon(field, vitals))
+                .font((big ? Font.callout : .caption).weight(.semibold))
+                .foregroundStyle(color)
             Text(field.value(from: vitals) ?? "—")
-                .font(.callout.weight(.semibold).monospacedDigit())
-                .foregroundStyle(Theme.textPrimary)
+                .font((big ? Font.system(size: main, design: .rounded) : .callout).weight(big ? .bold : .semibold).monospacedDigit())
+                .foregroundStyle(odd ? color : Theme.textPrimary)
             if !field.unit.isEmpty {
                 Text(field.unit).font(.caption2).foregroundStyle(Theme.textTertiary)
             }
@@ -142,13 +237,16 @@ struct VitalsHistoryView: View {
             ScrollView {
                 VStack(spacing: 20) {
                     if let v = device?.sensors {
+                        if !v.sockActive {
+                            Text("No reading right now.").font(.headline).foregroundStyle(Theme.warn)
+                        }
                         currentGrid(v)
                     } else {
                         Text("Sock isn't reporting right now (it may be charging or off-foot).")
                             .font(.subheadline).foregroundStyle(Theme.textSecondary)
                             .multilineTextAlignment(.center).padding(.top, 30)
                     }
-                    chartCard("Heart rate", unit: "bpm", color: Theme.danger) { $0.heartRate.map(Double.init) }
+                    chartCard("Heart rate", unit: "bpm", color: Theme.accentWarm) { $0.heartRate.map(Double.init) }
                     chartCard("Oxygen", unit: "%", color: Theme.accent) { $0.oxygen.map(Double.init) }
                 }
                 .padding(20)
@@ -175,7 +273,7 @@ struct VitalsHistoryView: View {
             metric("Sleep", v.sleepLabel, "moon.zzz.fill")
             metric("Skin temp", v.skinTemp.map { String(format: "%.0f°F", $0) }, "thermometer.medium")
             metric("Battery", v.battery.map { "\($0)%" }, "battery.100")
-            metric("Signal", v.signalStrength.map { "\($0) dBm" }, "antenna.radiowaves.left.and.right")
+            metric("Signal", v.signalStrength.map { "\($0)" }, "antenna.radiowaves.left.and.right")
         }
     }
 
@@ -194,34 +292,43 @@ struct VitalsHistoryView: View {
 
     private func chartCard(_ title: String, unit: String, color: Color,
                            _ pick: @escaping (Vitals) -> Double?) -> some View {
-        let points: [Double] = service.history.compactMap { sample in
-            sample.snapshot.device(dsn: dsn).flatMap { pick($0.sensors) }
+        let points: [Sparkline.Point] = service.history.map { sample in
+            .init(date: sample.date, value: sample.snapshot.device(dsn: dsn).flatMap { pick($0.sensors) })
         }
+        let now = device.flatMap { pick($0.sensors) }
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(title).font(.headline).foregroundStyle(Theme.textPrimary)
                 Spacer()
-                if let last = points.last {
-                    Text("\(Int(last)) \(unit)").font(.subheadline.monospacedDigit())
-                        .foregroundStyle(color)
-                }
+                // Only what's being read now; the last known number would look current.
+                Text(now.map { "\(Int($0)) \(unit)" } ?? "—").font(.subheadline.monospacedDigit())
+                    .foregroundStyle(color)
             }
-            Sparkline(values: points, color: color)
+            Sparkline(points: points, color: color)
                 .frame(height: 64)
-            Text("Last \(points.count) samples").font(.caption2).foregroundStyle(Theme.textTertiary)
+            Text("Since \((points.first?.date ?? Date()).formatted(date: .omitted, time: .shortened)). Gaps are times without a reading.")
+                .font(.caption).foregroundStyle(Theme.textTertiary)
         }
         .padding(14)
         .glassCard()
     }
 }
 
-/// Minimal line chart for a series of values (no external dependency).
+/// Minimal line chart over time (no external dependency). The line breaks where nothing was read.
 struct Sparkline: View {
-    let values: [Double]
+    struct Point {
+        let date: Date
+        let value: Double?
+    }
+
+    let points: [Point]
     let color: Color
+    /// Two readings further apart than this aren't joined.
+    private let gap: TimeInterval = 20
 
     var body: some View {
         GeometryReader { geo in
+            let values = points.compactMap(\.value)
             if values.count < 2 {
                 Text("Collecting…")
                     .font(.caption).foregroundStyle(Theme.textTertiary)
@@ -229,13 +336,17 @@ struct Sparkline: View {
             } else {
                 let lo = values.min() ?? 0
                 let hi = values.max() ?? 1
-                let span = max(hi - lo, 1)
+                let span = max(hi - lo, 4)
+                let start = points.first?.date ?? Date()
+                let length = max((points.last?.date ?? start).timeIntervalSince(start), 1)
                 Path { p in
-                    for (i, v) in values.enumerated() {
-                        let x = geo.size.width * CGFloat(i) / CGFloat(values.count - 1)
-                        let y = geo.size.height * (1 - CGFloat((v - lo) / span))
-                        if i == 0 { p.move(to: CGPoint(x: x, y: y)) }
-                        else { p.addLine(to: CGPoint(x: x, y: y)) }
+                    var last: Date?
+                    for point in points {
+                        guard let v = point.value else { last = nil; continue }
+                        let at = CGPoint(x: geo.size.width * point.date.timeIntervalSince(start) / length,
+                                         y: geo.size.height * (1 - (v - lo) / span))
+                        if let last, point.date.timeIntervalSince(last) < gap { p.addLine(to: at) } else { p.move(to: at) }
+                        last = point.date
                     }
                 }
                 .stroke(color, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))

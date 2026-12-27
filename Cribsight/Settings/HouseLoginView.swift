@@ -42,7 +42,12 @@ struct HouseLoginView: View {
         }
         .preferredColorScheme(.dark)
         .tint(Theme.accent)
-        .onAppear { username = config.settings.connection.username }
+        .onAppear {
+            username = config.settings.connection.username
+            if config.settings.connection.hostTrimmed.isEmpty, let house = HouseSetup.current {
+                config.settings.connection.host = house.host
+            }
+        }
     }
 
     private func signIn() {

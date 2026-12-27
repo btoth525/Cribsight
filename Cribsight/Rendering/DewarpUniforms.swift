@@ -103,7 +103,13 @@ enum Framing {
         var o = clampFlat(o, tex: tex, view: view)
         o.pan -= dx / o.zoom
         o.tilt -= dy / o.zoom
-        return clampFlat(o, tex: tex, view: view)
+        return wholeIfWhole(clampFlat(o, tex: tex, view: view), lowest: flatMinZoom(tex: tex, view: view))
+    }
+
+    /// All the way out is stored as "the whole picture", not as this pane's number for it, which
+    /// would crop the picture after a rotation or a trip to fullscreen.
+    static func wholeIfWhole(_ o: ViewOrientation, lowest: Float) -> ViewOrientation {
+        o.zoom <= lowest * 1.005 ? .wholePicture : o
     }
 
     /// Pinch: what's under the fingers (`at`, 0…1 of the pane) stays there.
@@ -113,7 +119,8 @@ enum Framing {
         o.zoom = min(max(before * scale, flatMinZoom(tex: tex, view: view)), maxZoom)
         o.pan += (at.x - 0.5) * (1 / before - 1 / o.zoom)
         o.tilt += (at.y - 0.5) * (1 / before - 1 / o.zoom)
-        return clampFlat(o, tex: tex, view: view)
+        o = clampFlat(o, tex: tex, view: view)
+        return scale < 1 ? wholeIfWhole(o, lowest: flatMinZoom(tex: tex, view: view)) : o
     }
 
     // Ceiling fisheye. `tilt` is how far from straight down, `pan` the compass direction.
@@ -141,7 +148,7 @@ enum Framing {
         let limit = max(fisheyeMaxTilt(zoom: o.zoom, outputFOV: outputFOV, lensFOV: lensFOV), min(o.tilt, 1.4))
         o.tilt = min((x * x + y * y).squareRoot(), limit)
         if o.tilt > 1e-4 { o.pan = atan2(y, x) }
-        return o
+        return wholeIfWhole(o, lowest: fisheyeMinZoom(outputFOV: outputFOV, lensFOV: lensFOV, view: view))
     }
 
     static func zoomFisheye(_ o: ViewOrientation, by scale: Float, outputFOV: Float, lensFOV: Float, view: Float) -> ViewOrientation {
@@ -152,6 +159,6 @@ enum Framing {
             let limit = fisheyeMaxTilt(zoom: o.zoom, outputFOV: outputFOV, lensFOV: lensFOV)
             if o.tilt > limit { o.tilt = max(limit, o.tilt * scale) }
         }
-        return o
+        return scale < 1 ? wholeIfWhole(o, lowest: lowest) : o
     }
 }

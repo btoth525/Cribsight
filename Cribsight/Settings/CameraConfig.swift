@@ -49,9 +49,8 @@ enum VitalsField: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .heartRate: return "bpm"
         case .oxygen, .oxygenAvg, .humidity, .battery: return "%"
-        case .sleep, .movement: return ""
+        case .sleep, .movement, .signal: return ""
         case .skinTemp, .roomTemp: return "°F"
-        case .signal: return "dBm"
         case .noise: return "dB"
         }
     }
@@ -239,7 +238,7 @@ extension CameraSettings {
         owletSockDSN = try c.decodeIfPresent(String.self, forKey: .owletSockDSN)
         bridgeCamera = try c.decodeIfPresent(String.self, forKey: .bridgeCamera)
         showsSock = try c.decodeIfPresent(Bool.self, forKey: .showsSock) ?? false
-        hudFields = try c.decodeIfPresent([VitalsField].self, forKey: .hudFields) ?? VitalsField.defaultFields
+        hudFields = ((try? c.decodeIfPresent([VitalsField].self, forKey: .hudFields)) ?? nil) ?? VitalsField.defaultFields
     }
 }
 

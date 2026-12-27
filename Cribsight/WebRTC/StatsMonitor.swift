@@ -8,6 +8,9 @@ struct PaneStats: Equatable {
     var bitrateKbps: Double = 0
     var width: Int = 0
     var height: Int = 0
+    /// How long this device holds pictures / sound before playing them, in ms.
+    var videoDelayMs: Double = 0
+    var audioDelayMs: Double = 0
 
     var resolutionText: String {
         width > 0 && height > 0 ? "\(width)×\(height)" : "—"
@@ -24,6 +27,7 @@ final class StatsMonitor {
 
     private var lastBytes: Double = 0
     private var lastTimestampUs: Double = 0
+    private var lastHeld: [String: (total: Double, count: Double)] = [:]
     /// Last published snapshot — carried forward so a poll that omits a field
     /// (common at 5 Hz) doesn't blink fps/resolution to 0 or feed a false-quiet
     /// sample into cry detection.
@@ -51,6 +55,7 @@ final class StatsMonitor {
         timer = nil
         lastBytes = 0
         lastTimestampUs = 0
+        lastHeld = [:]
         last = PaneStats()
     }
 
@@ -67,6 +72,14 @@ final class StatsMonitor {
 
             for (_, s) in report.statistics where s.type == "inbound-rtp" {
                 let kind = (s.values["kind"] as? String) ?? (s.values["mediaType"] as? String)
+                if let kind, let total = s.values["jitterBufferDelay"] as? Double,
+                   let count = (s.values["jitterBufferEmittedCount"] as? NSNumber)?.doubleValue {
+                    if let was = lastHeld[kind], count > was.count {
+                        let ms = (total - was.total) / (count - was.count) * 1000
+                        if kind == "audio" { stats.audioDelayMs = ms } else { stats.videoDelayMs = ms }
+                    }
+                    lastHeld[kind] = (total, count)
+                }
                 if kind == "audio" {
                     if let level = s.values["audioLevel"] as? Double {
                         stats.audioLevel = level

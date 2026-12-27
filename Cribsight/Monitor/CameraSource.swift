@@ -21,9 +21,11 @@ final class CameraSource: ObservableObject, Identifiable {
     var onCry: ((String) -> Void)?
 
     private var connection: ConnectionSettings
-    private let tokenProvider: () -> String?
     private var cryAlertsEnabled: Bool
     private var cryChimeEnabled: Bool
+
+    /// The user muted or unmuted this camera (remembered for next time).
+    var onMuteChanged: ((UUID, Bool) -> Void)?
 
     private var client: WebRTCClient?
     private var reconnect: ReconnectController?
@@ -33,14 +35,12 @@ final class CameraSource: ObservableObject, Identifiable {
 
     init(camera: CameraSettings,
          connection: ConnectionSettings,
-         tokenProvider: @escaping () -> String?,
          cryAlertsEnabled: Bool,
          cryChimeEnabled: Bool) {
         self.id = camera.id
         self.camera = camera
         self.isMuted = camera.startMuted
         self.connection = connection
-        self.tokenProvider = tokenProvider
         self.cryAlertsEnabled = cryAlertsEnabled
         self.cryChimeEnabled = cryChimeEnabled
         self.cryDetector.sensitivity = camera.crySensitivity
@@ -64,8 +64,7 @@ final class CameraSource: ObservableObject, Identifiable {
         guard !isRunning else { return }
         isRunning = true
 
-        let signaling = SignalingProvider(connection: connection,
-                                          tokenProvider: tokenProvider).make()
+        let signaling = SignalingProvider(connection: connection).make()
         let client = WebRTCClient(streamName: camera.streamName,
                                   startMuted: isMuted,
                                   signaling: signaling)
@@ -113,6 +112,7 @@ final class CameraSource: ObservableObject, Identifiable {
 
     func toggleMute() {
         setMuted(!isMuted)
+        onMuteChanged?(id, isMuted)
         Haptics.tap()
     }
 

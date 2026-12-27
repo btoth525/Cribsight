@@ -25,13 +25,13 @@ struct MonitorView: View {
     }
 
     private func showVitals(_ camera: CameraSettings) {
-        guard let dsn = camera.owletSockDSN else { return }
+        guard let dsn = vm.vitals.sock(for: camera)?.dsn else { return }
         vitalsSheet = VitalsSheet(dsn: dsn, title: camera.displayName)
     }
 
     private func showBabyControls(_ camera: CameraSettings) {
-        guard camera.isOwletBridge else { return }
-        babySheet = BabySheet(camera: camera.streamName, title: camera.displayName)
+        guard let bridge = camera.bridgeName else { return }
+        babySheet = BabySheet(camera: bridge, title: camera.displayName)
     }
 
     private var fisheyePane: PaneViewModel? {

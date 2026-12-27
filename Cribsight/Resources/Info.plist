@@ -65,6 +65,22 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>CribHost</key>
+	<string>$(CRIB_HOST)</string>
+	<key>CribUser</key>
+	<string>$(CRIB_USER)</string>
+	<key>CribPass</key>
+	<string>$(CRIB_PASS)</string>
+	<key>CribBabyStream</key>
+	<string>$(CRIB_BABY_STREAM)</string>
+	<key>CribBabyName</key>
+	<string>$(CRIB_BABY_NAME)</string>
+	<key>CribBabyBridge</key>
+	<string>$(CRIB_BABY_BRIDGE)</string>
+	<key>CribKidStream</key>
+	<string>$(CRIB_KID_STREAM)</string>
+	<key>CribKidName</key>
+	<string>$(CRIB_KID_NAME)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 </dict>

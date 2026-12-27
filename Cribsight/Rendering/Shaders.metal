@@ -24,8 +24,8 @@ struct DewarpUniforms {
     float texAspect;   // source W/H
 
     float viewAspect;  // output W/H
-    float pad1;
-    float pad2;
+    float halfAngle;   // perspective: angle from the view's centre to its top edge
+    float lensBlend;   // perspective: 0 = straight lines, 1 = lens-like (zoomed out)
     float pad3;
 };
 
@@ -102,9 +102,11 @@ fragment float4 fsDewarp(VSOut in [[stage_in]],
         // Passthrough (normal camera / raw fisheye) with digital PTZ: zoom about
         // the view center, then pan/tilt as view-space offsets. Offsets are
         // pre-clamped on the CPU so the window never leaves the frame.
-        float z = max(u.zoom, 1.0);
+        float z = max(u.zoom, 0.05);
         float2 v = (in.uv - 0.5) / z + 0.5 + float2(u.pan, u.tilt);
         srcUV = fillUV(v, u.texAspect, u.viewAspect);
+        // Zoomed out past the picture's edge: plain dark, not smeared edge pixels.
+        if (any(srcUV < 0.0) || any(srcUV > 1.0)) { return float4(0.02, 0.02, 0.03, 1.0); }
     } else if (u.mode == 1) {
         // Panorama: x → azimuth, y → polar angle.
         float coverage = (2.0 * M_PI_F) / max(u.zoom, 0.2);
@@ -112,24 +114,28 @@ fragment float4 fsDewarp(VSOut in [[stage_in]],
         theta = mix(u.panoUp, u.panoDown, in.uv.y);
         srcUV = fisheyeUV(theta, phi, u);
     } else if (u.mode == 2) {
-        // Rectilinear virtual-PTZ with a LEVEL horizon (the navigable mode pro
-        // fisheye apps use). pan = azimuth about the lens/vertical axis (z, which
-        // points down for a ceiling mount); tilt = elevation from straight-down.
-        // The "right" basis vector is kept horizontal, so dragging left↔right
-        // scrolls level instead of rolling the image.
-        float tanHalf = tan(u.outputFOV * 0.5) / max(u.zoom, 0.2);
-        float sx = (in.uv.x - 0.5) * 2.0 * tanHalf * max(u.viewAspect, 1e-4);
-        float sy = (0.5 - in.uv.y) * 2.0 * tanHalf;
+        // Virtual camera under a ceiling fisheye. pan = compass direction, tilt = angle from
+        // straight down. The view is tipped the shortest way from "straight down", so up on the
+        // screen is always up in the camera's own picture and dragging feels like moving a map.
+        float2 p = float2((in.uv.x - 0.5) * 2.0 * max(u.viewAspect, 1e-4), (0.5 - in.uv.y) * 2.0);
+        float rho = length(p);
+        // Straight-line projection up close; lens-like when zoomed out, where straight lines
+        // would stretch the edges without end.
+        float flatAngle = atan(rho * tan(min(u.halfAngle, 1.35)));
+        float lensAngle = rho * u.halfAngle;
+        float alpha = mix(flatAngle, lensAngle, u.lensBlend);
+        if (alpha > M_PI_F) { return float4(0.02, 0.02, 0.03, 1.0); }
 
-        float tilt = clamp(u.tilt, 0.02, 1.56);     // 0 = straight down, ~89° = horizontal
         float cp = cos(u.pan), sp = sin(u.pan);
-        float st = sin(tilt), ct = cos(tilt);
+        float st = sin(u.tilt), ct = cos(u.tilt);
+        float3 k = float3(-sp, cp, 0.0);               // the axis the view is tipped about
+        float3 fwd = float3(st * cp, st * sp, ct);
+        float3 x = float3(1.0, 0.0, 0.0), y = float3(0.0, -1.0, 0.0);
+        float3 right = x * ct + cross(k, x) * st + k * dot(k, x) * (1.0 - ct);
+        float3 up    = y * ct + cross(k, y) * st + k * dot(k, y) * (1.0 - ct);
 
-        float3 fwd   = float3(st * cp, st * sp, ct);   // view direction
-        float3 right = float3(-sp, cp, 0.0);           // always horizontal → level pan
-        float3 up    = cross(right, fwd);              // toward the ceiling
-
-        float3 dir = normalize(fwd + sx * right + sy * up);
+        float2 q = rho > 1e-5 ? p / rho : float2(0.0);
+        float3 dir = cos(alpha) * fwd + sin(alpha) * (q.x * right + q.y * up);
         theta = acos(clamp(dir.z, -1.0, 1.0));
         float phi = atan2(dir.y, dir.x);
         srcUV = fisheyeUV(theta, phi, u);

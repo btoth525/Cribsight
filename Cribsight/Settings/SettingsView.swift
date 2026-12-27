@@ -332,6 +332,15 @@ struct SettingsView: View {
 
     private var helpSection: some View {
         Section {
+            if HouseSetup.current != nil {
+                Button {
+                    config.restoreHouseSetup()
+                    Haptics.success()
+                    dismiss()
+                } label: {
+                    Label("Put our cameras back to normal", systemImage: "arrow.counterclockwise")
+                }
+            }
             Button {
                 Haptics.tap()
                 showTour = true
@@ -344,7 +353,7 @@ struct SettingsView: View {
         } header: {
             Text("Help & Kiosk")
         } footer: {
-            Text("Cribsight · v2 · LAN-only, no cloud.")
+            Text("Cribsight \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") · works on the home Wi-Fi only.")
         }
     }
 

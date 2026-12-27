@@ -32,7 +32,6 @@ struct CameraPaneView: View {
                 if interactive {
                     MetalDewarpView(renderer: pane.renderer)
                         .gesture(dragGesture(geo.size))
-                        .simultaneousGesture(magnifyGesture())
                         .onTapGesture(count: 2) { onToggleFullscreen() }
                 } else {
                     MetalDewarpView(renderer: pane.renderer)
@@ -53,6 +52,9 @@ struct CameraPaneView: View {
                 overlays(geo: geo)
                     .padding(14)
             }
+            // On the whole pane, not just the video: a finger that lands on the vitals or a button
+            // still counts towards the pinch.
+            .simultaneousGesture(magnifyGesture(geo.size), including: interactive ? .all : .subviews)
             .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: corner, style: .continuous)
@@ -63,9 +65,12 @@ struct CameraPaneView: View {
 
     // MARK: Overlays
 
-    @ViewBuilder
     private func overlays(geo: GeometryProxy) -> some View {
-        VStack {
+        // Vitals and buttons side by side need the room; on a phone the buttons go underneath, so
+        // her heart rate and oxygen stay readable.
+        let hasVitals = pane.camera.babyMode && vitalsService != nil
+        let controlsBelow = hasVitals && geo.size.width < 560
+        return VStack {
             // Top: label (left), and status + per-pane controls (right). Keeping the
             // controls up here means they never collide with the global control bar
             // that floats over the bottom-center on a side-by-side layout.
@@ -80,11 +85,18 @@ struct CameraPaneView: View {
                 Spacer()
                 VStack(alignment: .trailing, spacing: 8) {
                     statusBadge
-                    if controlsVisible {
+                    if controlsVisible && !controlsBelow {
                         quickControls(geo: geo)
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
                 }
+            }
+            if controlsVisible && controlsBelow {
+                HStack {
+                    Spacer()
+                    quickControls(geo: geo)
+                }
+                .transition(.opacity)
             }
             Spacer()
             HStack {
@@ -138,8 +150,8 @@ struct CameraPaneView: View {
                     pane.toggleMute()
                 }
             }
-            if !tiny && pane.camera.isOwletBridge && onBabyControls != nil {
-                GlassIconButton(systemName: "music.mic", size: 40, label: "Talk and lullabies") {
+            if !tiny && pane.camera.bridgeName != nil && onBabyControls != nil {
+                GlassIconButton(systemName: "music.mic", size: 40, label: "Sound machine") {
                     onBabyControls?()
                 }
             }
@@ -224,17 +236,21 @@ struct CameraPaneView: View {
                 let dx = Float((value.translation.width - lastDrag.width) / max(1, size.width))
                 let dy = Float((value.translation.height - lastDrag.height) / max(1, size.height))
                 lastDrag = value.translation
-                pane.applyDrag(dx: dx, dy: dy)
+                pane.applyDrag(dx: dx, dy: dy, view: Self.aspect(size))
             }
             .onEnded { _ in lastDrag = .zero; pane.endInteraction() }
     }
 
-    private func magnifyGesture() -> some Gesture {
+    private static func aspect(_ size: CGSize) -> Float { Float(max(1, size.width) / max(1, size.height)) }
+
+    private func magnifyGesture(_ size: CGSize) -> some Gesture {
         MagnifyGesture()
             .onChanged { value in
                 let delta = value.magnification / max(0.01, lastZoom)
                 lastZoom = value.magnification
-                pane.applyZoom(Float(delta))
+                pane.applyZoom(Float(delta),
+                               at: SIMD2(Float(value.startAnchor.x), Float(value.startAnchor.y)),
+                               view: Self.aspect(size))
             }
             .onEnded { _ in lastZoom = 1; pane.endInteraction() }
     }

@@ -97,6 +97,8 @@ struct ViewOrientation: Codable, Equatable {
     var zoom: Float = 1     // 1 = nominal output FOV; >1 zooms in
 
     static let identity = ViewOrientation()
+    /// Zoomed all the way out (each view clamps this to "the whole picture").
+    static let wholePicture = ViewOrientation(pan: 0, tilt: 0, zoom: 0)
 }
 
 /// Fisheye lens calibration + default framing for the dewarp shader.
@@ -172,11 +174,19 @@ struct CameraSettings: Codable, Equatable, Identifiable {
     var isOwletBridge: Bool = false
     /// Paired Owlet sock (by dsn) whose vitals show on this camera.
     var owletSockDSN: String? = nil
+    /// This camera's name on the Owlet bridge when its video comes through Frigate: gives it the
+    /// bridge's room sensors and sound machine.
+    var bridgeCamera: String? = nil
+    /// Show the household's sock here without picking one by hand (when exactly one is paired).
+    var showsSock: Bool = false
     /// Which vitals appear on the live HUD, in order (user-customizable).
     var hudFields: [VitalsField] = VitalsField.defaultFields
 
     /// Baby Mode = has live sock vitals / bridge talk + lullaby.
-    var babyMode: Bool { isOwletBridge || owletSockDSN != nil }
+    var babyMode: Bool { bridgeName != nil || owletSockDSN != nil || showsSock }
+
+    /// The bridge camera behind this pane, however its video arrives.
+    var bridgeName: String? { isOwletBridge ? streamName : bridgeCamera }
 
     static func owlet() -> CameraSettings {
         CameraSettings(
@@ -227,11 +237,25 @@ extension CameraSettings {
         presets = try c.decodeIfPresent([ViewPreset].self, forKey: .presets) ?? []
         isOwletBridge = try c.decodeIfPresent(Bool.self, forKey: .isOwletBridge) ?? false
         owletSockDSN = try c.decodeIfPresent(String.self, forKey: .owletSockDSN)
+        bridgeCamera = try c.decodeIfPresent(String.self, forKey: .bridgeCamera)
+        showsSock = try c.decodeIfPresent(Bool.self, forKey: .showsSock) ?? false
         hudFields = try c.decodeIfPresent([VitalsField].self, forKey: .hudFields) ?? VitalsField.defaultFields
     }
 }
 
 extension ViewPreset {
+    /// The built-in aims for the ceiling camera over the kid's bed.
+    static var house: [ViewPreset] {
+        [
+            ViewPreset(name: "Bed", systemImage: "bed.double.fill", mode: .perspective,
+                       orientation: ViewOrientation(pan: -2.03, tilt: 0.32, zoom: 1.0)),
+            ViewPreset(name: "Whole room", systemImage: "circle.circle", mode: .perspective,
+                       orientation: .wholePicture),
+            ViewPreset(name: "Door", systemImage: "door.left.hand.closed", mode: .perspective,
+                       orientation: ViewOrientation(pan: -0.65, tilt: 1.0, zoom: 1.0))
+        ]
+    }
+
     /// Quick aims for the immersive virtual-PTZ (the only fisheye mode the app exposes).
     static var defaults: [ViewPreset] {
         [

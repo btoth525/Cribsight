@@ -9,8 +9,9 @@ import WebRTC
 /// any trickle `webrtc/candidate` messages).
 final class WebSocketSignaling: NSObject, Signaling {
     private let wsBase: String
-    /// Read fresh on each exchange so reconnects use a refreshed Frigate token.
-    private let tokenProvider: () -> String?
+    /// Asked on every exchange, so a reconnect at 3 am signs in again if the token ran out.
+    private let tokenProvider: (@escaping (String?) -> Void) -> Void
+    private var tokenInUse: String?
 
     private var task: URLSessionWebSocketTask?
     private var completion: ((Result<String, Error>) -> Void)?
@@ -22,7 +23,7 @@ final class WebSocketSignaling: NSObject, Signaling {
     /// fail — the exchange that replaced them.
     private var generation = 0
 
-    init(wsBase: String, tokenProvider: @escaping () -> String?) {
+    init(wsBase: String, tokenProvider: @escaping (@escaping (String?) -> Void) -> Void) {
         self.wsBase = wsBase
         self.tokenProvider = tokenProvider
     }
@@ -47,9 +48,24 @@ final class WebSocketSignaling: NSObject, Signaling {
         comps.queryItems = [URLQueryItem(name: "src", value: streamName)]
         guard let url = comps.url else { resolve(gen, .failure(SignalingError.badURL)); return }
 
+        tokenProvider { [weak self] token in
+            DispatchQueue.main.async {
+                guard let self, gen == self.generation else { return }
+                guard let token, !token.isEmpty else {
+                    self.resolve(gen, .failure(SignalingError.network(
+                        BridgeGate.shared.loginProblem ?? "Waiting to sign in to the camera server.")))
+                    return
+                }
+                self.open(url, token: token, offer: offer, gen: gen)
+            }
+        }
+    }
+
+    private func open(_ url: URL, token: String, offer: String, gen: Int) {
+        tokenInUse = token
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
-        if let token = tokenProvider(), !token.isEmpty {
+        do {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.setValue("frigate_token=\(token)", forHTTPHeaderField: "Cookie")
         }
@@ -90,10 +106,17 @@ final class WebSocketSignaling: NSObject, Signaling {
     }
 
     private func receiveLoop(_ gen: Int) {
+        let task = self.task
         task?.receive { [weak self] result in
             guard let self = self else { return }
             switch result {
             case .failure(let error):
+                // The token ran out (they last a day) or was revoked: sign in again next try.
+                if let code = (task?.response as? HTTPURLResponse)?.statusCode, code == 401 || code == 403 {
+                    DispatchQueue.main.async {
+                        if gen == self.generation, let stale = self.tokenInUse { BridgeGate.shared.forgetToken(stale) }
+                    }
+                }
                 self.resolve(gen, .failure(SignalingError.network(error.localizedDescription)))
             case .success(let message):
                 self.handle(message, gen)

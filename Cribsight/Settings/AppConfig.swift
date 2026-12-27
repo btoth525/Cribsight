@@ -56,6 +56,8 @@ struct AppSettings: Codable, Equatable {
     var hasCompletedOnboarding: Bool = false
     var hasSeenTour: Bool = false
     var owlet: OwletBridgeSettings = OwletBridgeSettings()
+    /// The `HouseSetup.version` last applied here (0 = never).
+    var houseVersion: Int = 0
 
     static let `default` = AppSettings()
 }
@@ -81,6 +83,7 @@ extension AppSettings {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) { hasCompletedOnboarding = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .hasSeenTour) { hasSeenTour = v }
         if let v = try c.decodeIfPresent(OwletBridgeSettings.self, forKey: .owlet) { owlet = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .houseVersion) { houseVersion = v }
     }
 }
 
@@ -106,6 +109,7 @@ final class AppConfig: ObservableObject {
             self.settings = .default
         }
         applyOwletBridgeDefaults()
+        applyHouseSetup()
         BridgeGate.install()
         configureBridgeGate()
     }
@@ -122,6 +126,31 @@ final class AppConfig: ObservableObject {
         } else if settings.owlet.host == "192.168.1.204" && settings.owlet.controlPort == 1984 {
             settings.owlet.controlPort = 1985
         }
+    }
+
+    /// The built-in cameras and stacked view, applied once per `HouseSetup.version`. Later changes
+    /// made in Settings or by moving the views stick.
+    private func applyHouseSetup() {
+        guard let house = HouseSetup.current else { return }
+        #if DEBUG
+        if HouseSetup.testHost != nil { settings.houseVersion = 0 }
+        #endif
+        if settings.houseVersion < HouseSetup.version { house.apply(to: &settings) }
+        if house.hasLogin, settings.connection.username == house.username, frigatePassword != house.password {
+            frigatePassword = house.password
+        }
+        persist()   // property observers don't run for changes made during init
+    }
+
+    /// Settings button: the built-in cameras and stacked view again, whatever was changed.
+    func restoreHouseSetup() {
+        HouseSetup.current?.apply(to: &settings)
+    }
+
+    /// The cameras are built in but this device has never signed in.
+    var needsHouseLogin: Bool {
+        HouseSetup.current != nil && settings.houseVersion > 0
+            && (!settings.connection.isComplete || (frigatePassword ?? "").isEmpty)
     }
 
     private func persist() {

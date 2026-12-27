@@ -292,6 +292,14 @@ final class BridgeGate: @unchecked Sendable {
     /// The door failed (unreachable, login refused): go direct until then, instead of paying a
     /// timeout (or a refused login, which Frigate rate-limits) on every 3-second vitals poll.
     private var skipUntil = Date.distantPast
+    /// Frigate turned a login down (wrong password, or too many tries): no new try before this.
+    private var loginHoldUntil = Date.distantPast
+    /// "Too many logins" answers in a row. The first one is usually Frigate's one-per-second rule
+    /// (two devices opening at once), so it only costs a couple of seconds.
+    private var busyLogins = 0
+    /// Why the last login failed, for the camera pane.
+    private var _loginProblem: String?
+    var loginProblem: String? { lock.lock(); defer { lock.unlock() }; return _loginProblem }
 
     /// Never routed back through `BridgeGateProtocol`.
     let session: URLSession = {
@@ -313,6 +321,8 @@ final class BridgeGate: @unchecked Sendable {
         if base != frigateBase || connection.username != username || (password ?? "") != self.password {
             token = nil
             skipUntil = .distantPast
+            loginHoldUntil = .distantPast
+            _loginProblem = nil
         }
         owletHost = owlet.hostTrimmed
         vitalsPort = owlet.vitalsPort
@@ -356,6 +366,11 @@ final class BridgeGate: @unchecked Sendable {
         lock.lock(); token = nil; lock.unlock()
     }
 
+    /// Drop `stale` only, so two cameras noticing the same expired token cause one new login.
+    func forgetToken(_ stale: String) {
+        lock.lock(); if token == stale { token = nil }; lock.unlock()
+    }
+
     /// The Frigate token, logging in when there isn't one. One login at a time; nil when it fails.
     func withToken(_ completion: @escaping (String?) -> Void) {
         lock.lock()
@@ -363,6 +378,7 @@ final class BridgeGate: @unchecked Sendable {
         guard let frigateBase, let url = URL(string: frigateBase + "/api/login") else {
             lock.unlock(); completion(nil); return
         }
+        if Date() < loginHoldUntil { lock.unlock(); completion(nil); return }
         waiters.append(completion)
         if loggingIn { lock.unlock(); return }
         loggingIn = true
@@ -387,7 +403,25 @@ final class BridgeGate: @unchecked Sendable {
             self.loggingIn = false
             // A refused or unreachable login: stay off the door for five minutes (Frigate limits
             // wrong-password attempts, and the vitals poll would spend them all).
-            if found == nil { self.skipUntil = Date().addingTimeInterval(300) }
+            if found == nil {
+                self.skipUntil = Date().addingTimeInterval(300)
+                switch (response as? HTTPURLResponse)?.statusCode {
+                case 429:
+                    self._loginProblem = "Frigate is limiting logins. Trying again shortly."
+                    self.loginHoldUntil = Date().addingTimeInterval([2, 6, 20][min(self.busyLogins, 2)])
+                    self.busyLogins += 1
+                case .some(let code) where code == 400 || code == 401 || code == 403:
+                    self._loginProblem = "Frigate didn't accept the saved login. Check it in Settings."
+                    self.loginHoldUntil = Date().addingTimeInterval(300)
+                default:
+                    self._loginProblem = "Can't reach the camera server. Is this device on the home Wi-Fi?"
+                }
+            } else {
+                self.skipUntil = .distantPast
+                self.loginHoldUntil = .distantPast
+                self._loginProblem = nil
+                self.busyLogins = 0
+            }
             let waiting = self.waiters
             self.waiters = []
             self.lock.unlock()
@@ -414,7 +448,7 @@ final class BridgeGateProtocol: URLProtocol, @unchecked Sendable {
             direct()
             return
         }
-        let body = request.httpBody ?? Self.read(request.httpBodyStream)
+        let body = Self.body(of: request)
         attempt(secured: secured, body: body, retried: false)
     }
 
@@ -429,8 +463,10 @@ final class BridgeGateProtocol: URLProtocol, @unchecked Sendable {
             guard let token else { self.direct(body: body); return }
             var through = self.request
             through.url = secured
-            through.httpBody = body
+            // Stream first: the two replace each other, so clearing the stream last erases the body
+            // (every video offer, sound machine command and talk clip used to arrive empty).
             through.httpBodyStream = nil
+            through.httpBody = body
             through.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             through.setValue("frigate_token=\(token)", forHTTPHeaderField: "Cookie")
             self.running = BridgeGate.shared.session.dataTask(with: through) { [weak self] data, response, error in
@@ -468,9 +504,9 @@ final class BridgeGateProtocol: URLProtocol, @unchecked Sendable {
         guard !stopped else { return }
         let plain = (request as NSURLRequest).mutableCopy() as? NSMutableURLRequest ?? NSMutableURLRequest(url: request.url ?? URL(fileURLWithPath: "/"))
         URLProtocol.setProperty(true, forKey: Self.handledKey, in: plain)
-        if let body {
+        if let body = body ?? Self.body(of: request), !body.isEmpty {
+            plain.httpBodyStream = nil      // before the body, as above
             plain.httpBody = body
-            plain.httpBodyStream = nil
         }
         running = BridgeGate.shared.session.dataTask(with: plain as URLRequest) { [weak self] data, response, error in
             guard let self, !self.stopped else { return }
@@ -495,13 +531,18 @@ final class BridgeGateProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    private static func read(_ stream: InputStream?) -> Data? {
+    static func body(of request: URLRequest) -> Data? {
+        request.httpBody ?? read(request.httpBodyStream)
+    }
+
+    static func read(_ stream: InputStream?) -> Data? {
         guard let stream else { return nil }
         stream.open()
         defer { stream.close() }
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 32 * 1024)
-        while stream.hasBytesAvailable {
+        // Read to the end; `hasBytesAvailable` can say no before the first byte is ready.
+        while true {
             let count = stream.read(&buffer, maxLength: buffer.count)
             if count <= 0 { break }
             data.append(buffer, count: count)

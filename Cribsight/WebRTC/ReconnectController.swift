@@ -22,6 +22,9 @@ final class ReconnectController {
     /// a stream that connects but never delivers media doesn't thrash live↔off.
     private var stallCount = 0
     private var lastState: PaneConnectionState = .idle
+    /// When the current connection went live. Frames get `watchdogTimeout` from here: the first
+    /// picture has to wait for the camera's next key frame.
+    private var liveSince = Date.distantPast
     private var retryTimer: Timer?
     private var watchdogTimer: Timer?
 
@@ -63,6 +66,7 @@ final class ReconnectController {
 
     /// Feed connection-state changes from the client.
     func noteState(_ state: PaneConnectionState) {
+        if state.isLive && !lastState.isLive { liveSince = Date() }
         lastState = state
         switch state {
         case .live:
@@ -105,7 +109,7 @@ final class ReconnectController {
             // Only police a connection we believe is live; otherwise the backoff
             // path already owns recovery.
             guard self.lastState.isLive else { return }
-            if self.lastFrameAge() > self.watchdogTimeout {
+            if min(self.lastFrameAge(), Date().timeIntervalSince(self.liveSince)) > self.watchdogTimeout {
                 // Live but no frames: a stalled/half-open stream. Grow the backoff
                 // with each consecutive stall so we don't flap live↔off forever.
                 self.stallCount += 1
@@ -115,7 +119,7 @@ final class ReconnectController {
                 self.scheduleReconnect(initialDelay: self.backoffDelay())
             } else {
                 // Frames are flowing again — genuinely healthy, reset the stall count.
-                self.stallCount = 0
+                if self.lastFrameAge() < 2 { self.stallCount = 0 }
             }
         }
         RunLoop.main.add(timer, forMode: .common)

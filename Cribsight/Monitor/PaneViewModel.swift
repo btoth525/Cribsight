@@ -35,10 +35,9 @@ final class PaneViewModel: ObservableObject, Identifiable {
         self.source = source
         self.renderer = DewarpRenderer(sink: source.sink)
         let cam = source.camera
-        // Non-fisheye panes use identity (1×, centered) — their pan/tilt/zoom are
-        // digital-PTZ view offsets, not a fisheye aim.
+        // Flat cameras open on the whole picture, so nothing at the edges is hidden.
         self.orientation = initialView?.orientation
-            ?? (cam.isFisheye ? cam.dewarp.defaultOrientation : .identity)
+            ?? (cam.isFisheye ? cam.dewarp.defaultOrientation : .wholePicture)
         self.mode = initialView?.mode ?? cam.dewarp.mode
         updateUniforms()
         // Re-publish source changes (connection/stats/mute/cry) as our own.
@@ -53,43 +52,30 @@ final class PaneViewModel: ObservableObject, Identifiable {
 
     // MARK: Gestures / framing
 
-    /// `dx`/`dy` are raw drag deltas normalized to the pane size (fractions).
-    func applyDrag(dx: Float, dy: Float) {
+    /// `dx`/`dy` are drag deltas as fractions of the pane, `view` the pane's width / height.
+    func applyDrag(dx: Float, dy: Float, view: Float) {
         if camera.isFisheye {
-            // Drag left/right pans level around the room (azimuth), up/down tilts
-            // between straight-down and the walls. Per-camera invert flags flip either
-            // axis for odd mounts. tilt is an elevation angle (0…~89° off nadir).
-            let panDir: Float = camera.dewarp.invertPan ? 1 : -1
-            let tiltDir: Float = camera.dewarp.invertTilt ? -1 : 1
-            orientation.pan += panDir * dx * 2.6
-            orientation.tilt = min(max(orientation.tilt + tiltDir * dy * 2.0, 0.02), 1.56)
+            let lens = camera.dewarp
+            orientation = Framing.dragFisheye(orientation, dx: dx, dy: dy,
+                                              outputFOV: lens.outputFOVDegrees * .pi / 180,
+                                              lensFOV: lens.lensFOVDegrees * .pi / 180, view: view,
+                                              invertX: lens.invertPan, invertY: lens.invertTilt)
         } else {
-            // Digital pan while zoomed in: the content follows the finger, so the
-            // view window moves opposite the drag, scaled by the zoom.
-            let z = max(orientation.zoom, 1)
-            guard z > 1.001 else { return }
-            orientation.pan -= dx / z
-            orientation.tilt -= dy / z
-            clampDigitalOffsets()
+            orientation = Framing.dragFlat(orientation, dx: dx, dy: dy, tex: renderer.texAspect, view: view)
         }
         updateUniforms()
     }
 
-    func applyZoom(_ scale: Float) {
+    func applyZoom(_ scale: Float, at anchor: SIMD2<Float>, view: Float) {
         if camera.isFisheye {
-            orientation.zoom = min(max(orientation.zoom * scale, 0.4), 4.0)
+            let lens = camera.dewarp
+            orientation = Framing.zoomFisheye(orientation, by: scale,
+                                              outputFOV: lens.outputFOVDegrees * .pi / 180,
+                                              lensFOV: lens.lensFOVDegrees * .pi / 180, view: view)
         } else {
-            orientation.zoom = min(max(orientation.zoom * scale, 1.0), 5.0)
-            clampDigitalOffsets()
+            orientation = Framing.zoomFlat(orientation, by: scale, at: anchor, tex: renderer.texAspect, view: view)
         }
         updateUniforms()
-    }
-
-    /// Keep the digital-PTZ window inside the frame (offsets shrink as zoom does).
-    private func clampDigitalOffsets() {
-        let limit = (1 - 1 / max(orientation.zoom, 1)) / 2
-        orientation.pan = min(max(orientation.pan, -limit), limit)
-        orientation.tilt = min(max(orientation.tilt, -limit), limit)
     }
 
     func apply(preset: ViewPreset) {
@@ -101,7 +87,7 @@ final class PaneViewModel: ObservableObject, Identifiable {
     }
 
     func resetView() {
-        orientation = camera.isFisheye ? camera.dewarp.defaultOrientation : .identity
+        orientation = camera.isFisheye ? camera.dewarp.defaultOrientation : .wholePicture
         mode = camera.dewarp.mode
         updateUniforms()
         persistAim()

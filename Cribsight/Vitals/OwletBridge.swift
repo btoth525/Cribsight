@@ -211,6 +211,9 @@ final class VitalsService: ObservableObject {
 
     private var settings = OwletBridgeSettings()
     private var timer: Timer?
+    /// Readings older than this are taken off the screen: an old heart rate must never look live.
+    private let staleAfter: TimeInterval = 20
+    private var lastGood = Date.distantPast
     private let maxSamples = 600   // ~30 min @ 3s
 
     deinit {
@@ -224,12 +227,18 @@ final class VitalsService: ObservableObject {
 
     func device(dsn: String?) -> VitalsDevice? { snapshot?.device(dsn: dsn) }
 
+    /// The sock shown on a camera: the one picked in Settings, or the only one in the house.
+    func sock(for camera: CameraSettings) -> VitalsDevice? {
+        if let dsn = camera.owletSockDSN { return device(dsn: dsn) }
+        return camera.showsSock && socks.count == 1 ? socks.first : nil
+    }
+
     /// Merged vitals to display on a camera: the paired sock's HR/O2/sleep merged
     /// with the matching bridge cam's room sensors (temp/humidity/noise). Nil when
     /// there's neither a paired sock nor a matching bridge camera.
     func vitals(for camera: CameraSettings) -> Vitals? {
-        let sock = device(dsn: camera.owletSockDSN)?.sensors
-        let room = snapshot?.cameras.first { $0.name == camera.streamName }?.sensors
+        let sock = sock(for: camera)?.sensors
+        let room = snapshot?.cameras.first { $0.name == camera.bridgeName }?.sensors
         guard sock != nil || room != nil else { return nil }
         return (sock ?? Vitals()).merging(room: room)
     }
@@ -269,7 +278,11 @@ final class VitalsService: ObservableObject {
             let dict = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             DispatchQueue.main.async {
                 self.reachable = ok && dict != nil
-                guard let dict else { return }
+                guard ok, let dict else {
+                    if Date().timeIntervalSince(self.lastGood) > self.staleAfter { self.snapshot = nil }
+                    return
+                }
+                self.lastGood = Date()
                 let snap = VitalsSnapshot(json: dict)
                 self.snapshot = snap
                 self.history.append(Sample(date: Date(), snapshot: snap))

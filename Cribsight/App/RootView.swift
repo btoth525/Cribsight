@@ -8,7 +8,9 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            if config.settings.hasCompletedOnboarding && config.isConfigured {
+            if config.needsHouseLogin {
+                HouseLoginView(config: config) { monitor.applySettingsChange() }
+            } else if config.settings.hasCompletedOnboarding && config.isConfigured {
                 MonitorView(vm: monitor)
                     .onAppear {
                         monitor.start()

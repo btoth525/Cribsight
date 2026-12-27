@@ -36,16 +36,13 @@ enum SignalingError: LocalizedError {
 /// Builds the right `Signaling` for the current connection mode.
 struct SignalingProvider {
     let connection: ConnectionSettings
-    /// Latest Frigate JWT (nil in direct mode / before login).
-    let tokenProvider: () -> String?
-
     func make() -> Signaling {
         switch connection.mode {
         case .go2rtc:
             return WHEPSignaling(apiBase: connection.apiBase)
         case .frigate:
             return WebSocketSignaling(wsBase: connection.wsBase,
-                                      tokenProvider: tokenProvider)
+                                      tokenProvider: BridgeGate.shared.withToken)
         }
     }
 }

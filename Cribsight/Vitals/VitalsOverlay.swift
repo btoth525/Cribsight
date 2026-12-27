@@ -10,7 +10,7 @@ struct VitalsOverlay: View {
     var onTap: () -> Void
 
     /// Wrap onto a new row after this many metrics so the pill never runs off a tile.
-    private let perRow = 4
+    private let perRow = 3
 
     private var fields: [VitalsField] { camera.hudFields }
 
@@ -21,20 +21,47 @@ struct VitalsOverlay: View {
     }
 
     var body: some View {
-        if let vitals = service.vitals(for: camera), !fields.isEmpty {
-            Button { onTap() } label: {
+        if !fields.isEmpty {
+            // A tap gesture, not a Button: a pinch that starts here must not open the history.
+            Group {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(rows(fields).enumerated()), id: \.offset) { _, row in
-                        HStack(spacing: 10) {
-                            ForEach(row) { stat($0, vitals) }
+                    if let vitals = service.vitals(for: camera) {
+                        if let note = sockNote { noteRow(note) }
+                        // With the sock off, its readings are only dashes: show the room's instead.
+                        let shown = sockNote == nil ? fields : fields.filter { $0.isRoom }
+                        ForEach(Array(rows(shown).enumerated()), id: \.offset) { _, row in
+                            HStack(spacing: 10) {
+                                ForEach(row) { stat($0, vitals) }
+                            }
                         }
+                    } else {
+                        noteRow(service.reachable ? "Waiting for Owlet…" : "Owlet not connected")
                     }
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .glassPill()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .glassCard(cornerRadius: 18)
             }
-            .buttonStyle(.plain)
+            .contentShape(Rectangle())
+            .onTapGesture { onTap() }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+        }
+    }
+
+    /// Why there are no heart rate and oxygen numbers, in words (nil while they're coming in).
+    private var sockNote: String? {
+        guard camera.showsSock || camera.owletSockDSN != nil else { return nil }
+        guard let sock = service.sock(for: camera)?.sensors else { return "No sock found" }
+        if sock.sockActive { return nil }
+        if sock.charging == true { return "Sock charging" + (sock.battery.map { " · \($0)%" } ?? "") }
+        return "Sock not reading"
+    }
+
+    private func noteRow(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "heart.slash").font(.caption.weight(.semibold)).foregroundStyle(Theme.warn)
+            Text(text).font(.callout.weight(.semibold)).foregroundStyle(Theme.textPrimary)
         }
     }
 
@@ -50,6 +77,8 @@ struct VitalsOverlay: View {
                 Text(field.unit).font(.caption2).foregroundStyle(Theme.textTertiary)
             }
         }
+        .lineLimit(1)
+        .minimumScaleFactor(0.6)
     }
 
     private func icon(_ field: VitalsField, _ vitals: Vitals) -> String {
@@ -66,6 +95,9 @@ struct VitalsOverlay: View {
 }
 
 extension VitalsField {
+    /// Read by the camera, not the sock.
+    var isRoom: Bool { [.roomTemp, .humidity, .noise].contains(self) }
+
     /// Display-only color cue (NOT a medical alert — the Owlet app/base do the real
     /// alerting). Green = nominal, amber = watch, red = out of the typical range.
     func color(from v: Vitals) -> Color {

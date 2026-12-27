@@ -16,6 +16,8 @@ final class DewarpRenderer: NSObject, MTKViewDelegate {
 
     /// Updated on the main thread by the pane view model.
     var uniforms = DewarpUniformsData()
+    /// Shape of the camera's picture, for the gesture math. Main thread, like drawing.
+    private(set) var texAspect: Float = 16.0 / 9.0
 
     private let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -86,11 +88,11 @@ final class DewarpRenderer: NSObject, MTKViewDelegate {
             return
         }
 
-        var u = uniforms
         let w = CVPixelBufferGetWidth(latest.buffer)
         let h = max(1, CVPixelBufferGetHeight(latest.buffer))
-        u.texAspect = Float(w) / Float(h)
-        u.viewAspect = Float(view.drawableSize.width / max(1, view.drawableSize.height))
+        texAspect = Float(w) / Float(h)
+        var u = uniforms.resolved(texAspect: Float(w) / Float(h),
+                                  viewAspect: Float(view.drawableSize.width / max(1, view.drawableSize.height)))
         u.rotation = Int32(Self.rotationIndex(latest.rotation))
 
         rpd.colorAttachments[0].loadAction = .clear
@@ -134,11 +136,10 @@ final class DewarpRenderer: NSObject, MTKViewDelegate {
         rpd.colorAttachments[0].storeAction = .store
         rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.02, 0.02, 0.03, 1)
 
-        var u = uniforms
         let w = CVPixelBufferGetWidth(latest.buffer)
         let h = max(1, CVPixelBufferGetHeight(latest.buffer))
-        u.texAspect = Float(w) / Float(h)
-        u.viewAspect = Float(width) / Float(height)
+        var u = uniforms.resolved(texAspect: Float(w) / Float(h),
+                                  viewAspect: Float(width) / Float(height))
         u.rotation = Int32(Self.rotationIndex(latest.rotation))
 
         let cmd = queue.makeCommandBuffer()

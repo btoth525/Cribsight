@@ -29,10 +29,6 @@ final class MonitorViewModel: ObservableObject {
 
     /// One source per distinct camera used by the active layout.
     private var sources: [UUID: CameraSource] = [:]
-    /// Frigate auth session (nil in Direct mode).
-    private var frigateClient: FrigateClient?
-    private var loginInFlight = false
-    private lazy var tokenProvider: () -> String? = { [weak self] in self?.frigateClient?.token }
 
     /// Live Owlet sock + room vitals from the bridge (Baby Mode). The HUD overlay
     /// observes this directly, so polling refreshes only the pill — it does NOT
@@ -40,6 +36,9 @@ final class MonitorViewModel: ObservableObject {
     let vitals = VitalsService()
 
     private var nightTimer: Timer?
+    #if DEBUG
+    private var testTimer: Timer?
+    #endif
     private var controlsHideWork: DispatchWorkItem?
     private var toastWork: DispatchWorkItem?
 
@@ -59,8 +58,6 @@ final class MonitorViewModel: ObservableObject {
     /// Talk + lullaby actions against the Owlet bridge (nil if the bridge isn't set up).
     var owletControl: OwletControl? { OwletControl(settings: config.settings.owlet) }
 
-    private func isOwlet(_ id: UUID) -> Bool { config.camera(for: id)?.isOwletBridge == true }
-
     func pane(forSlot slotID: UUID) -> PaneViewModel? {
         panes.first { $0.id == slotID }
     }
@@ -72,7 +69,7 @@ final class MonitorViewModel: ObservableObject {
     func start() {
         AudioController.shared.activate()
         UIApplication.shared.isIdleTimerDisabled = config.settings.keepAwake
-        connectThenStartSources()
+        startSources()
         vitals.update(settings: config.settings.owlet)
         startNightTimer()
         evaluateNightMode()
@@ -101,71 +98,16 @@ final class MonitorViewModel: ObservableObject {
         guard config.settings.hasCompletedOnboarding, config.isConfigured else { return }
         AudioController.shared.activate()
         UIApplication.shared.isIdleTimerDisabled = config.settings.keepAwake
-        connectThenStartSources()
+        startSources()
         vitals.update(settings: config.settings.owlet)
         startNightTimer()
         evaluateNightMode()
     }
 
-    /// In Frigate mode, log in for a JWT before starting the sources (their
-    /// WebSocket signaling reads the token via `frigateClient`). Direct mode
-    /// starts immediately. `CameraSource.start()` is guarded against double-start.
-    private func connectThenStartSources() {
-        // Owlet bridge cameras stream directly over go2rtc — no login needed.
-        startSources(owlet: true)
-
-        // Frigate cameras need a JWT first.
-        let needsFrigate = sources.keys.contains { !isOwlet($0) }
-        guard needsFrigate else { return }
-        guard config.settings.connection.mode == .frigate else {
-            startSources(owlet: false)
-            return
-        }
-        // Avoid a duplicate login on cold launch, where both RootView.onAppear and
-        // scenePhase==.active fire before the first login returns.
-        guard !loginInFlight else { return }
-        loginInFlight = true
-        let conn = config.settings.connection
-        // Reuse the existing client (and its URLSession) when the address is
-        // unchanged, so repeated foreground/settings cycles don't churn sessions.
-        let client: FrigateClient
-        if let existing = frigateClient, existing.apiBase == conn.apiBase {
-            client = existing
-        } else {
-            client = FrigateClient(apiBase: conn.apiBase)
-            frigateClient = client
-        }
-        client.login(username: conn.username, password: config.frigatePassword ?? "") { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.loginInFlight = false
-                switch result {
-                case .success:
-                    self.startSources(owlet: false)
-                case .failure(let error):
-                    self.showToast("Frigate login failed · \(error.localizedDescription)")
-                }
-            }
-        }
-    }
-
-    /// Start the running-eligible sources of one kind (Owlet bridge vs Frigate).
-    private func startSources(owlet: Bool) {
-        for (id, source) in sources where isOwlet(id) == owlet {
-            if !source.isRunning { source.start() }
-        }
-    }
-
-    private func startIdleSources() {
-        startSources(owlet: true)
-        let needsFrigateLogin = config.settings.connection.mode == .frigate
-            && frigateClient?.token == nil
-            && sources.keys.contains { !isOwlet($0) && !(sources[$0]?.isRunning ?? true) }
-        if needsFrigateLogin {
-            connectThenStartSources()
-        } else {
-            startSources(owlet: false)
-        }
+    /// Every camera connects on its own and keeps retrying; signing in to Frigate happens inside
+    /// the connection (`BridgeGate`), so one failed login can't leave a camera dark all night.
+    private func startSources() {
+        for source in sources.values where !source.isRunning { source.start() }
     }
 
     // MARK: Sources & panes
@@ -188,12 +130,17 @@ final class MonitorViewModel: ObservableObject {
                                       cryAlertsEnabled: config.settings.cryAlertsEnabled,
                                       cryChimeEnabled: config.settings.cryChimeEnabled)
             } else {
-                let source = CameraSource(camera: cam, connection: conn, tokenProvider: tokenProvider,
+                let source = CameraSource(camera: cam, connection: conn,
                                           cryAlertsEnabled: config.settings.cryAlertsEnabled,
                                           cryChimeEnabled: config.settings.cryChimeEnabled)
                 source.onCry = { [weak self] name in
                     self?.recordSoundEvent(camera: name)
                     self?.showToast("Sound detected · \(name)")
+                }
+                source.onMuteChanged = { [weak self] id, muted in
+                    guard let self,
+                          let i = self.config.settings.cameras.firstIndex(where: { $0.id == id }) else { return }
+                    self.config.settings.cameras[i].startMuted = muted
                 }
                 sources[id] = source
             }
@@ -228,7 +175,7 @@ final class MonitorViewModel: ObservableObject {
     func applySettingsChange() {
         Haptics.isEnabled = config.settings.hapticsEnabled
         rebuildPanes()
-        connectThenStartSources()
+        startSources()
         vitals.update(settings: config.settings.owlet)
         UIApplication.shared.isIdleTimerDisabled = config.settings.keepAwake
         evaluateNightMode()
@@ -254,13 +201,13 @@ final class MonitorViewModel: ObservableObject {
     func commitLayout(_ layout: PaneLayout) {
         config.saveLayout(layout)
         rebuildPanes()
-        startIdleSources()
+        startSources()
     }
 
     func selectLayout(_ id: UUID) {
         config.selectLayout(id)
         rebuildPanes()
-        startIdleSources()
+        startSources()
         Haptics.selection()
     }
 
@@ -326,6 +273,9 @@ final class MonitorViewModel: ObservableObject {
     // MARK: Night mode
 
     private func startNightTimer() {
+        #if DEBUG
+        startTestReport()
+        #endif
         nightTimer?.invalidate()
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
             self?.evaluateNightMode()
@@ -414,6 +364,28 @@ final class MonitorViewModel: ObservableObject {
             break
         }
     }
+
+    #if DEBUG
+    /// One line per camera every 5 s, for test runs without a person watching.
+    private func startTestReport() {
+        guard HouseSetup.testHost != nil, testTimer == nil else { return }
+        testTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            var line = "\(Int(Date().timeIntervalSince1970))"
+            for source in self.sources.values.sorted(by: { $0.camera.displayName < $1.camera.displayName }) {
+                line += " | \(source.camera.displayName) \(source.connectionState.label) \(Int(source.stats.fps))fps \(source.stats.resolutionText)"
+                    + String(format: " frame %.2fs ago, held v%.0f/a%.0f ms, sound %.4f", source.sink.ageSeconds,
+                              source.stats.videoDelayMs, source.stats.audioDelayMs, source.stats.audioLevel)
+            }
+            let v = self.config.cameras.first.flatMap { self.vitals.vitals(for: $0) }
+            line += " | owlet room \(v?.roomTemp ?? -1) sock battery \(v?.battery ?? -1)\n"
+            var request = URLRequest(url: URL(string: "http://\(HouseSetup.testHost ?? ""):8971/report")!)
+            request.httpMethod = "POST"
+            request.httpBody = Data(line.utf8)
+            URLSession.shared.dataTask(with: request).resume()
+        }
+    }
+    #endif
 
     // MARK: Toast
 
